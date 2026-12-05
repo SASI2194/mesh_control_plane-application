@@ -39,7 +39,7 @@ from utils.scheduler_logger import SchedulerLogger
 from monitoring.bandwidth_monitor import RealtimeBandwidthMonitor
 from dashboard.server import start_dashboard_background, DATA_PROVIDER
 
-from core.network_models import MeshSample
+from core.network_models import MeshSample, ChunkReassembler, MAP_CHUNK_THRESHOLD
 from mesh_transport.zenoh_session import resolve_zenoh_config_path
 
 
@@ -803,6 +803,7 @@ class MeshNode:
         # In-memory payload cache for latched state topics (/tf_static, /robot_description, etc.)
         self.latched_payload_cache = {}
         self.active_demand_subs = {}
+        self.chunk_reassembler = ChunkReassembler()
 
         self.ros_sub_bridge = ROSSubscriberBridge(self.registry, self.on_local_ros_message, node=None, device_ns=my_dev_ns)
 
@@ -975,20 +976,28 @@ class MeshNode:
                                         dev_prefix = d
                                         break
                                 ns_key = f"filtered/55/{dev_prefix}/{clean_t}"
-                                packed_c = MeshSample.pack_payload(0, time.time(), c_payload, origin_ip=self.my_ip)
-                                self.forward_session.session.put(ns_key, packed_c)
                                 global_key = f"filtered/55/{clean_t}"
-                                self.forward_session.session.put(global_key, packed_c)
+                                target_keys = [ns_key, global_key]
                                 if is_2d_occupancy_grid_topic(clean_t):
-                                    self.forward_session.session.put(f"filtered/55/{dev_prefix}/map", packed_c)
-                                    self.forward_session.session.put("filtered/55/map", packed_c)
-                                    self.forward_session.session.put(f"filtered/55/{dev_prefix}/rtabmap/map", packed_c)
-                                    self.forward_session.session.put("filtered/55/rtabmap/map", packed_c)
-                                if is_rtabmap_3d_cloud_topic(clean_t):
-                                    for c_base in ["cloud_obstacles", "cloud_map", "cloud_ground", "octomap_grid"]:
-                                        if c_base in clean_t:
-                                            self.forward_session.session.put(f"filtered/55/{dev_prefix}/rtabmap/{c_base}", packed_c)
-                                            self.forward_session.session.put(f"filtered/55/rtabmap/{c_base}", packed_c)
+                                    for k_m in [
+                                        f"filtered/55/{dev_prefix}/map",
+                                        "filtered/55/map",
+                                        f"filtered/55/{dev_prefix}/rtabmap/map",
+                                        "filtered/55/rtabmap/map",
+                                    ]:
+                                        if k_m not in target_keys:
+                                            target_keys.append(k_m)
+                                frames = MeshSample.encode_transport_frames(
+                                    c_payload,
+                                    chunk_threshold=MAP_CHUNK_THRESHOLD,
+                                )
+                                now_ts = time.time()
+                                for idx, frame in enumerate(frames):
+                                    packed_c = MeshSample.pack_payload(0, now_ts, frame, origin_ip=self.my_ip)
+                                    for t_k in target_keys:
+                                        self.forward_session.session.put(t_k, packed_c)
+                                    if len(frames) > 1 and idx + 1 < len(frames):
+                                        time.sleep(0.001)
                         except Exception:
                             pass
             except Exception:
@@ -1363,10 +1372,18 @@ class MeshNode:
                     if c_origin != self.my_ip:
                         continue
                     try:
-                        packed_c = MeshSample.pack_payload(0, now_t, c_payload, origin_ip=self.my_ip)
                         out_key = f"filtered/55/{self.my_dev_ns}/rtabmap/{c_base}"
-                        self.forward_session.session.put(out_key, packed_c)
-                        print(f"[{reason}] Delivered cached 3D cloud {out_key} ({len(c_payload)} B) to remote subscriber")
+                        frames = MeshSample.encode_transport_frames(
+                            c_payload,
+                            chunk_threshold=MAP_CHUNK_THRESHOLD,
+                        )
+                        num_frames = len(frames)
+                        for idx, frame in enumerate(frames):
+                            packed_c = MeshSample.pack_payload(0, now_t, frame, origin_ip=self.my_ip)
+                            self.forward_session.session.put(out_key, packed_c)
+                            if num_frames > 1 and idx + 1 < num_frames:
+                                time.sleep(0.001)
+                        print(f"[{reason}] Delivered cached 3D cloud {out_key} ({len(c_payload)} B, {num_frames} frame(s)) to remote subscriber")
                     except Exception:
                         pass
                     break
@@ -1476,11 +1493,19 @@ class MeshNode:
             if origin_ip == self.my_ip or origin_ip in ["127.0.0.1", "localhost"]:
                 return
 
-            # Record remote node activity and Rx subscriber metrics for peer sample
+            # Record remote node activity and reassemble chunked/compressed payloads before Rx metrics & ROS publish
             DATA_PROVIDER.record_node_activity(origin_ip, remote_timestamp=timestamp)
+            if not hasattr(self, "chunk_reassembler"):
+                self.chunk_reassembler = ChunkReassembler()
+            complete, full_payload = self.chunk_reassembler.process_frame(origin_ip, key_str, raw_payload)
+            if not complete or full_payload is None:
+                return
+            raw_payload = full_payload
+
             ros_topic = self.mapper.zenoh_to_ros(key_str)
             if ros_topic:
-                self.bw_monitor.record_rx_sample(ros_topic, len(raw_payload), seq_num)
+                effective_seq = seq_num if seq_num > 0 else None
+                self.bw_monitor.record_rx_sample(ros_topic, len(raw_payload), effective_seq)
                 is_latched = any(k in ros_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(ros_topic) or is_rtabmap_3d_cloud_topic(ros_topic)
                 if is_latched:
                     self.latched_payload_cache[ros_topic] = (raw_payload, origin_ip)
@@ -1563,29 +1588,9 @@ class MeshNode:
                     base_topic = t_name
                     break
 
-        # Adaptive PointCloud2 Decimation for RTAB-Map 3D Clouds:
-        # Prevent cumulative point growth from exceeding the 4 MB Zenoh transport MTU ceiling.
-        # Downsamples large clouds (> 2 MB) to ~60,000 points (~1.8 MB), guaranteeing 100% reliable
-        # transport across the wireless mesh with sub-5ms CPU processing.
-        if is_rtabmap_3d_cloud_topic(ros_topic) and len(payload_bytes) > 2000000:
-            try:
-                import math, array, numpy as np
-                from rclpy.serialization import deserialize_message, serialize_message
-                from sensor_msgs.msg import PointCloud2
-                pc_msg = deserialize_message(payload_bytes, PointCloud2)
-                target_pts = 60000
-                total_pts = pc_msg.width * max(pc_msg.height, 1)
-                if total_pts > target_pts and pc_msg.point_step > 0:
-                    stride = math.ceil(total_pts / target_pts)
-                    arr = np.frombuffer(pc_msg.data, dtype=np.uint8).reshape(-1, pc_msg.point_step)
-                    sliced = arr[::stride].copy().tobytes()
-                    pc_msg.data = array.array('B', sliced)
-                    pc_msg.height = 1
-                    pc_msg.width = len(sliced) // pc_msg.point_step
-                    pc_msg.row_step = len(sliced)
-                    payload_bytes = serialize_message(pc_msg)
-            except Exception:
-                pass
+        # Note: Full lossless RTAB-Map 3D PointCloud2 payloads (including >2 MB clouds)
+        # are preserved without point decimation or compression and transported losslessly
+        # via raw chunked Zenoh frames in ForwardingEngine / ChunkReassembler.
 
         if is_rtabmap_3d_cloud_topic(ros_topic):
             self._last_local_cloud_rx_time = time.time()

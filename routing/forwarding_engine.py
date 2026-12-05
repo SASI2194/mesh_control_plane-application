@@ -18,7 +18,13 @@ Responsibility:
 ===============================================================================
 """
 
-from core.network_models import MeshSample
+import time
+
+from core.network_models import (
+    MeshSample,
+    MAP_CHUNK_THRESHOLD,
+    GENERAL_CHUNK_THRESHOLD,
+)
 from ros.topic_database import is_2d_occupancy_grid_topic, is_rtabmap_3d_cloud_topic
 
 
@@ -187,14 +193,16 @@ class ForwardingEngine:
 
         #################################################################
         # Pack payload with sequence metadata header & origin IP
+        # (Losslessly compress/chunk large 2D/3D maps & multi-MB payloads
+        # so zero points are lost and Zenoh TX queues never overflow)
         #################################################################
 
         origin = sample.origin_ip if sample.origin_ip and sample.origin_ip != "127.0.0.1" else self.my_ip
-        packed_payload = MeshSample.pack_payload(
-            sample.sequence_number,
-            sample.timestamp,
+        is_map_or_cloud = is_rtabmap_3d_cloud_topic(sample.key) or is_2d_occupancy_grid_topic(sample.key)
+        threshold = MAP_CHUNK_THRESHOLD if is_map_or_cloud else GENERAL_CHUNK_THRESHOLD
+        frames = MeshSample.encode_transport_frames(
             sample.payload,
-            origin_ip=origin
+            chunk_threshold=threshold,
         )
 
         #################################################################
@@ -202,15 +210,28 @@ class ForwardingEngine:
         #################################################################
 
         try:
-            for pub_key in keys_to_publish:
-                self.session.publish(
-                    pub_key,
-                    packed_payload
+            num_frames = len(frames)
+            for idx, frame in enumerate(frames):
+                packed_payload = MeshSample.pack_payload(
+                    sample.sequence_number,
+                    sample.timestamp,
+                    frame,
+                    origin_ip=origin
                 )
+                for pub_key in keys_to_publish:
+                    self.session.publish(
+                        pub_key,
+                        packed_payload
+                    )
+                if num_frames > 1 and idx + 1 < num_frames:
+                    time.sleep(0.001)
 
             self.forwarded_packets += 1
             self.forwarded_bytes += len(sample.payload)
-            print(f"[FORWARD] {output_key} -> {keys_to_publish} (Seq #{sample.sequence_number})")
+            if num_frames > 1:
+                print(f"[FORWARD] {output_key} -> {keys_to_publish} (Seq #{sample.sequence_number}, {num_frames} lossless chunks, {len(sample.payload)} B)")
+            else:
+                print(f"[FORWARD] {output_key} -> {keys_to_publish} (Seq #{sample.sequence_number})")
 
         except Exception as ex:
 
