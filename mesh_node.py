@@ -33,7 +33,13 @@ from scheduler.bandwidth_scheduler import BandwidthScheduler
 from scheduler.admission_controller import AdmissionController
 from scheduler.congestion_controller import CongestionController
 
-from ros.topic_database import TopicRegistry, is_2d_occupancy_grid_topic, is_rtabmap_3d_cloud_topic
+from ros.topic_database import (
+    TopicRegistry,
+    is_2d_occupancy_grid_topic,
+    is_rtabmap_3d_cloud_topic,
+    is_heartbeat_or_health_topic,
+    is_priority_control_topic,
+)
 from utils.config_manager import ConfigManager
 from utils.scheduler_logger import SchedulerLogger
 from monitoring.bandwidth_monitor import RealtimeBandwidthMonitor
@@ -98,6 +104,7 @@ class ROSPublisherBridge:
         self.topic_types = {}
         self.node = None
         self.registry = registry
+        self.device_ns = device_ns
         self.last_republished_time = {}
         self.republished_lock = Lock()
         try:
@@ -132,6 +139,7 @@ class ROSPublisherBridge:
 
                 is_sys = registry.is_system_topic(topic_name)
                 is_latched = any(k in topic_name for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(topic_name) or is_rtabmap_3d_cloud_topic(topic_name)
+                is_hb = is_heartbeat_or_health_topic(topic_name)
                 
                 topics_to_prereg = []
                 base_t = topic_name if topic_name.startswith("/") else "/" + topic_name
@@ -145,10 +153,10 @@ class ROSPublisherBridge:
                     if not device_ns:
                         topics_to_prereg.append(base_t)
 
-                    # For latched state topics (e.g. 2D maps, RTAB-Map 3D clouds, robot_description, tf_static),
-                    # pre-register publishers across REMOTE fleet entities with TRANSIENT_LOCAL durability.
-                    # This ensures late-joining subscribers (e.g. RViz2 on GCS) immediately discover the topics.
-                    if is_latched:
+                    # For latched state topics and heartbeat/health aliveness topics,
+                    # pre-register publishers across REMOTE fleet entities so subscribers (e.g. ros2 topic echo on GCS)
+                    # discover and receive them immediately at origin interval rate without startup delay.
+                    if is_latched or is_hb:
                         if not device_ns and base_t not in topics_to_prereg:
                             topics_to_prereg.append(base_t)
                         for f_ns in IP_TO_NAMESPACE.values():
@@ -182,7 +190,7 @@ class ROSPublisherBridge:
                     if sys_topic not in self.publishers:
                         pub_durability = DurabilityPolicy.TRANSIENT_LOCAL if is_latched else DurabilityPolicy.VOLATILE
                         if is_2d_occupancy_grid_topic(sys_topic) or is_rtabmap_3d_cloud_topic(sys_topic):
-                            pub_depth = 5
+                            pub_depth = 1
                         elif is_latched or "tf" in sys_topic:
                             pub_depth = 100
                         else:
@@ -362,7 +370,7 @@ class ROSPublisherBridge:
                 t_durability = DurabilityPolicy.TRANSIENT_LOCAL if ("static" in target_t or is_latched_topic) else DurabilityPolicy.VOLATILE
                 if target_t not in self.publishers:
                     if is_2d_occupancy_grid_topic(target_t) or is_rtabmap_3d_cloud_topic(target_t):
-                        pub_depth = 5
+                        pub_depth = 1
                     elif is_transform or "static" in target_t or is_latched_topic:
                         pub_depth = 100
                     else:
@@ -390,6 +398,9 @@ class ROSPublisherBridge:
             last_t = self.last_republished_time.get(ros_topic, 0.0)
             if (now - last_t) < window_sec:
                 return True
+            # Never match our own local device-namespaced topics against remote unnamespaced mirrors
+            if self.device_ns and ros_topic.startswith(f"/{self.device_ns}/"):
+                return False
             clean = ros_topic.lstrip("/")
             for t, val in self.last_republished_time.items():
                 clean_t = t.lstrip("/")
@@ -443,6 +454,14 @@ class ROSSubscriberBridge:
             self.map_node = rclpy.create_node(map_node_name)
             self.map_executor = SingleThreadedExecutor()
             self.map_executor.add_node(self.map_node)
+
+            # Dedicated isolated node and executor strictly for Priority-1 lightweight control/heartbeat/status topics
+            # (/heart_beat, */heartbeat, /sensor_health_status, /rtabmap/info, /rtabmap/global_path, etc.)
+            # so 1 Hz aliveness and priority topics always transmit at exact origin interval without 700+ Mbps sensor starvation.
+            prio_node_name = f"mesh_control_plane_priority_transmitter_{device_ns}" if device_ns else "mesh_control_plane_priority_transmitter"
+            self.priority_node = rclpy.create_node(prio_node_name)
+            self.priority_executor = SingleThreadedExecutor()
+            self.priority_executor.add_node(self.priority_node)
 
             sensor_sub_qos = QoSProfile(
                 depth=30,
@@ -508,8 +527,9 @@ class ROSSubscriberBridge:
                     if target_topic not in self.subscribers:
                         is_transform_sub = target_topic == "/tf" or target_topic == "/tf_static" or target_topic.endswith("/tf") or target_topic.endswith("/tf_static")
                         is_latched_sub = any(k in target_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(target_topic) or is_rtabmap_3d_cloud_topic(target_topic)
+                        is_prio_ctrl = is_priority_control_topic(target_topic)
                         sub_durability = DurabilityPolicy.TRANSIENT_LOCAL if is_latched_sub else DurabilityPolicy.VOLATILE
-                        sub_reliability = ReliabilityPolicy.RELIABLE if (is_transform_sub or is_latched_sub) else ReliabilityPolicy.BEST_EFFORT
+                        sub_reliability = ReliabilityPolicy.RELIABLE if (is_transform_sub or is_latched_sub or is_prio_ctrl) else ReliabilityPolicy.BEST_EFFORT
                         # For dynamic transform (/tf), keep queue depth lean (depth=10) on the dedicated TF node
                         # so transforms are dispatched in real-time (< 1ms) and can never suffer queue buffer lag.
                         # For high-volume 3D clouds and occupancy grid maps, keep depth lean (depth=5) to eliminate RAM exhaustion.
@@ -531,6 +551,8 @@ class ROSSubscriberBridge:
                             sub_node = self.tf_node
                         elif is_latched_sub and hasattr(self, 'map_node') and self.map_node:
                             sub_node = self.map_node
+                        elif is_prio_ctrl and hasattr(self, 'priority_node') and self.priority_node:
+                            sub_node = self.priority_node
                         else:
                             sub_node = self.node
 
@@ -571,8 +593,11 @@ class ROSSubscriberBridge:
             if hasattr(self, 'map_executor') and self.map_executor:
                 self.map_thread = Thread(target=self._map_spin_loop, daemon=True)
                 self.map_thread.start()
+            if hasattr(self, 'priority_executor') and self.priority_executor:
+                self.priority_thread = Thread(target=self._priority_spin_loop, daemon=True)
+                self.priority_thread.start()
 
-            print(f"[INFO] ROS 2 Native Subscriber Bridge active (Dedicated TF & Map/3D-Cloud nodes, zero-copy raw capture for base + /{device_ns}/...)")
+            print(f"[INFO] ROS 2 Native Subscriber Bridge active (Dedicated TF, Map/3D-Cloud & Priority-1 Control nodes, zero-copy raw capture for base + /{device_ns}/...)")
         except Exception as e:
             print(f"[WARNING] ROS 2 Native Subscriber Bridge initialization warning: {e}")
 
@@ -603,6 +628,16 @@ class ROSSubscriberBridge:
             elif hasattr(self, 'map_node') and self.map_node:
                 import rclpy
                 rclpy.spin(self.map_node)
+        except Exception:
+            pass
+
+    def _priority_spin_loop(self):
+        try:
+            if hasattr(self, 'priority_executor') and self.priority_executor:
+                self.priority_executor.spin()
+            elif hasattr(self, 'priority_node') and self.priority_node:
+                import rclpy
+                rclpy.spin(self.priority_node)
         except Exception:
             pass
 
@@ -639,10 +674,17 @@ class ROSSubscriberBridge:
                 is_transform_sub = target_topic in ("/tf", "/tf_static") or target_topic.endswith("/tf") or target_topic.endswith("/tf_static")
                 is_latched_sub = any(k in target_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(target_topic) or is_rtabmap_3d_cloud_topic(target_topic)
                 sub_durability = DurabilityPolicy.TRANSIENT_LOCAL if is_latched_sub else DurabilityPolicy.VOLATILE
-                sub_reliability = ReliabilityPolicy.RELIABLE if (is_transform_sub or is_latched_sub) else ReliabilityPolicy.BEST_EFFORT
+                sub_reliability = ReliabilityPolicy.RELIABLE if (is_transform_sub or is_latched_sub or is_priority_control_topic(target_topic)) else ReliabilityPolicy.BEST_EFFORT
                 sub_depth = 5 if (is_2d_occupancy_grid_topic(target_topic) or is_rtabmap_3d_cloud_topic(target_topic)) else 30
                 sub_qos = QoSProfile(depth=sub_depth, reliability=sub_reliability, durability=sub_durability, history=HistoryPolicy.KEEP_LAST)
-                sub_node = self.tf_node if (is_transform_sub and hasattr(self, 'tf_node') and self.tf_node) else self.node
+                if is_transform_sub and hasattr(self, 'tf_node') and self.tf_node:
+                    sub_node = self.tf_node
+                elif is_latched_sub and hasattr(self, 'map_node') and self.map_node:
+                    sub_node = self.map_node
+                elif is_priority_control_topic(target_topic) and hasattr(self, 'priority_node') and self.priority_node:
+                    sub_node = self.priority_node
+                else:
+                    sub_node = self.node
 
                 type_str = "sensor_msgs/msg/PointCloud2" if is_rtabmap_3d_cloud_topic(target_topic) else "std_msgs/msg/String"
                 if hasattr(self, 'registry') and self.registry:
@@ -684,7 +726,7 @@ class MeshNode:
         self.my_ip = self._detect_local_ip()
         while not self.my_ip or not self.my_ip.startswith("192.168.3."):
             print("[NETWORK WAITING] Waiting for 192.168.3.x Mesh Network interface to become active... (data held/discarded)")
-            time.sleep(1.0)
+            time.sleep(0.25)
             self.my_ip = self._detect_local_ip()
 
         self.republished_hashes = {}  # payload_hash -> monotonic_expiry
@@ -720,6 +762,8 @@ class MeshNode:
         my_dev_ns = get_device_namespace(self.my_ip)
         self.my_dev_ns = my_dev_ns
         self.registry = TopicRegistry()
+        self._sorted_topic_keys = sorted(self.registry.all_topics().keys(), key=len, reverse=True)
+        self._last_demand_log = {}
         self.registry.print_topics()
         self.ros_bridge = ROSPublisherBridge(self.registry, device_ns=my_dev_ns)
 
@@ -807,12 +851,14 @@ class MeshNode:
 
         self.ros_sub_bridge = ROSSubscriberBridge(self.registry, self.on_local_ros_message, node=None, device_ns=my_dev_ns)
 
-        # Pre-declare permanent Zenoh subscriptions for system transform infrastructure (/tf, /tf_static) and latched state topics at startup
+        # Pre-declare permanent Zenoh subscriptions for system transform infrastructure (/tf, /tf_static),
+        # latched state topics, and Priority-1 heartbeat/health aliveness topics at startup.
         latched_keys_to_sub = [
             "filtered/55/tf", "filtered/55/tf_static", "filtered/55/robot_description",
             "filtered/55/map", "filtered/55/map_metadata", "filtered/55/rtabmap/map",
         ]
-        # Only subscribe to global unnamespaced 3D cloud keys on non-UGV stations (e.g. GCS) so UGVs never self-match their own Zenoh publishers
+        # Only subscribe to global unnamespaced 3D cloud & heartbeat keys on non-UGV stations (e.g. GCS)
+        # so UGVs never self-match their own Zenoh publishers.
         if not my_dev_ns or not my_dev_ns.startswith("ugv_"):
             latched_keys_to_sub.extend([
                 "filtered/55/rtabmap/cloud_obstacles", "filtered/55/rtabmap/cloud_map",
@@ -831,6 +877,18 @@ class MeshNode:
             latched_keys_to_sub.append(f"filtered/55/{dev_ns}/rtabmap/cloud_map")
             latched_keys_to_sub.append(f"filtered/55/{dev_ns}/rtabmap/cloud_ground")
             latched_keys_to_sub.append(f"filtered/55/{dev_ns}/rtabmap/octomap_grid")
+            # Pre-subscribe to remote fleet heartbeat/health topics on non-UGV stations (e.g. GCS)
+            if not my_dev_ns or not my_dev_ns.startswith("ugv_"):
+                for t_name in self.registry.all_topics().keys():
+                    if is_heartbeat_or_health_topic(t_name):
+                        t_clean = t_name if t_name.startswith("/") else "/" + t_name
+                        k_hb = f"filtered/55/{dev_ns}{t_clean}"
+                        if k_hb not in latched_keys_to_sub:
+                            latched_keys_to_sub.append(k_hb)
+                for hb_std in ["/heart_beat", "/camera/heartbeat", "/motor/heartbeat", "/front_camera/heartbeat", "/back_camera/heartbeat", "/left_camera/heartbeat", "/right_camera/heartbeat", "/lidar_2d/heartbeat", "/lidar_3d/heartbeat", "/imu/heartbeat", "/sensor_health_status"]:
+                    k_hb = f"filtered/55/{dev_ns}{hb_std}"
+                    if k_hb not in latched_keys_to_sub:
+                        latched_keys_to_sub.append(k_hb)
 
         for zk in latched_keys_to_sub:
             try:
@@ -861,23 +919,42 @@ class MeshNode:
         self.wifi_telemetry_thread = Thread(target=self._wifi_telemetry_loop, daemon=True)
         self.wifi_telemetry_thread.start()
 
-    def _mark_payload_republished(self, payload_bytes, ttl_sec=4.0):
+    def _mark_payload_republished(self, payload_bytes, ttl_sec=4.0, ros_topic=None):
         if not payload_bytes:
             return
         payload_hash = hashlib.md5(payload_bytes[:64]).digest()
+        keys_to_mark = []
+        if ros_topic:
+            keys_to_mark.append((ros_topic, payload_hash))
+            clean = ros_topic.lstrip("/")
+            for dev_prefix in ["ugv_", "gcs_"]:
+                if clean.startswith(dev_prefix) and "/" in clean:
+                    base_var = "/" + clean.split("/", 1)[1]
+                    keys_to_mark.append((base_var, payload_hash))
+                    break
+        else:
+            keys_to_mark.append((None, payload_hash))
         with self.republished_lock:
             now = time.monotonic()
-            self.republished_hashes[payload_hash] = now + ttl_sec
-            if len(self.republished_hashes) > 2000:
+            for k in keys_to_mark:
+                self.republished_hashes[k] = now + ttl_sec
+            if len(self.republished_hashes) > 4000:
                 self.republished_hashes = {h: exp for h, exp in self.republished_hashes.items() if exp > now}
 
-    def _is_payload_republished(self, payload_bytes):
+    def _is_payload_republished(self, payload_bytes, ros_topic=None):
         if not payload_bytes:
             return False
         payload_hash = hashlib.md5(payload_bytes[:64]).digest()
         with self.republished_lock:
-            exp = self.republished_hashes.get(payload_hash, 0.0)
-            return exp > time.monotonic()
+            now = time.monotonic()
+            if ros_topic:
+                if self.republished_hashes.get((ros_topic, payload_hash), 0.0) > now:
+                    return True
+                # Never match local device-namespaced topics against global hashes
+                if getattr(self, 'my_dev_ns', None) and ros_topic.startswith(f"/{self.my_dev_ns}/"):
+                    return False
+            exp = self.republished_hashes.get((None, payload_hash), 0.0)
+            return exp > now
 
     #####################################################################
 
@@ -997,12 +1074,12 @@ class MeshNode:
                                     for t_k in target_keys:
                                         self.forward_session.session.put(t_k, packed_c)
                                     if len(frames) > 1 and idx + 1 < len(frames):
-                                        time.sleep(0.001)
+                                        time.sleep(0.003)
                         except Exception:
                             pass
             except Exception:
                 pass
-            time.sleep(1.0)
+            time.sleep(0.25)
 
     def _wifi_telemetry_loop(self):
         """Broadcasts local NetMetal AX WiFi radio status over Zenoh & ROS 2 on /mesh_wifi_telemetry every 2s."""
@@ -1179,29 +1256,38 @@ class MeshNode:
 
     def _demand_monitor_loop(self):
         """Monitors local ROS 2 node graph for EXTERNAL subscriber interest (RViz2, ros2 topic echo) and dynamically declares/undeclares Zenoh subscribers on demand for active enabled fleet devices."""
+        enabled_namespaces = set(IP_TO_NAMESPACE.values())
+        last_cfg_refresh = 0.0
+        cached_proc_cmds = set()
+        last_proc_refresh = 0.0
         while self.running:
             try:
-                enabled_namespaces = set(IP_TO_NAMESPACE.values())
-                try:
-                    from utils.config_manager import ConfigManager
-                    cm = ConfigManager()
-                    f_cfg = cm.get_failover() or {}
-                    d_nodes = f_cfg.get("failover", {}).get("device_nodes", {})
-                    if d_nodes:
-                        active_ns = set()
-                        for d_info in d_nodes.values():
-                            if isinstance(d_info, dict) and d_info.get("enabled", True):
-                                h_ip = d_info.get("host_ip")
-                                if h_ip and h_ip in IP_TO_NAMESPACE:
-                                    active_ns.add(IP_TO_NAMESPACE[h_ip])
-                        if active_ns:
-                            enabled_namespaces = active_ns
-                except Exception:
-                    pass
+                now_mono = time.monotonic()
+                if now_mono - last_cfg_refresh >= 2.0:
+                    last_cfg_refresh = now_mono
+                    try:
+                        from utils.config_manager import ConfigManager
+                        cm = ConfigManager()
+                        f_cfg = cm.get_failover() or {}
+                        d_nodes = f_cfg.get("failover", {}).get("device_nodes", {})
+                        if d_nodes:
+                            active_ns = set()
+                            for d_info in d_nodes.values():
+                                if isinstance(d_info, dict) and d_info.get("enabled", True):
+                                    h_ip = d_info.get("host_ip")
+                                    if h_ip and h_ip in IP_TO_NAMESPACE:
+                                        active_ns.add(IP_TO_NAMESPACE[h_ip])
+                            if active_ns:
+                                enabled_namespaces = active_ns
+                    except Exception:
+                        pass
 
                 if self.ros_bridge and self.ros_bridge.node:
                     node = self.ros_bridge.node
-                    local_proc_cmds = self._get_local_process_cmdlines()
+                    if now_mono - last_proc_refresh >= 0.5:
+                        cached_proc_cmds = self._get_local_process_cmdlines()
+                        last_proc_refresh = now_mono
+                    local_proc_cmds = cached_proc_cmds
 
                     IGNORED_SYSTEM_SUBS = {
                         "ugv_hardware_monitor", "sensor_health_monitor", "fastlio_mapping",
@@ -1313,7 +1399,7 @@ class MeshNode:
                             else:
                                 if is_rtabmap_3d_cloud_topic(ns_topic) and hasattr(self, '_last_cloud_sub_counts'):
                                     self._last_cloud_sub_counts[ns_topic] = 0
-                                is_latched = any(k in zenoh_key for k in ["robot_description", "tf_static", "tf", "map_metadata"]) or is_2d_occupancy_grid_topic(zenoh_key) or is_rtabmap_3d_cloud_topic(zenoh_key)
+                                is_latched = any(k in zenoh_key for k in ["robot_description", "tf_static", "tf", "map_metadata"]) or is_2d_occupancy_grid_topic(zenoh_key) or is_rtabmap_3d_cloud_topic(zenoh_key) or is_heartbeat_or_health_topic(zenoh_key)
                                 if not is_latched and zenoh_key in self.active_demand_subs:
                                     zenoh_sub = self.active_demand_subs.pop(zenoh_key)
                                     try:
@@ -1357,7 +1443,7 @@ class MeshNode:
                                 self._remote_cloud_demanded = False
             except Exception:
                 pass
-            time.sleep(1.0)
+            time.sleep(0.25)
 
     def _deliver_cached_3d_clouds(self, reason: str = "LATCHED SYNC"):
         """Delivers latest locally-cached RTAB-Map 3D clouds ONCE onto the single device-namespaced Zenoh key."""
@@ -1382,7 +1468,7 @@ class MeshNode:
                             packed_c = MeshSample.pack_payload(0, now_t, frame, origin_ip=self.my_ip)
                             self.forward_session.session.put(out_key, packed_c)
                             if num_frames > 1 and idx + 1 < num_frames:
-                                time.sleep(0.001)
+                                time.sleep(0.003)
                         print(f"[{reason}] Delivered cached 3D cloud {out_key} ({len(c_payload)} B, {num_frames} frame(s)) to remote subscriber")
                     except Exception:
                         pass
@@ -1512,7 +1598,7 @@ class MeshNode:
 
             # Re-publish original raw ROS 2 payload back onto local Zenoh session for local ROS subscribers
             local_key = key_str[len("filtered/"):]
-            self._mark_payload_republished(raw_payload, ttl_sec=4.0)
+            self._mark_payload_republished(raw_payload, ttl_sec=4.0, ros_topic=ros_topic)
 
             try:
                 self.forward_session.session.put(local_key, raw_payload)
@@ -1533,7 +1619,7 @@ class MeshNode:
             return
 
         # Ignore local re-published samples received from mesh receiver or ROSPublisherBridge
-        if self._is_payload_republished(payload_bytes):
+        if self._is_payload_republished(payload_bytes, ros_topic=ros_topic):
             return
 
         if self.ros_bridge and self.ros_bridge.is_recently_republished(ros_topic, window_sec=1.0):
@@ -1550,7 +1636,8 @@ class MeshNode:
         )
 
         if mesh_sample.allowed:
-            if hasattr(self.forwarding, "has_subscribers") and not self.forwarding.has_subscribers(ros_topic):
+            is_hb = is_heartbeat_or_health_topic(ros_topic)
+            if not is_hb and hasattr(self.forwarding, "has_subscribers") and not self.forwarding.has_subscribers(ros_topic):
                 print(f"[DEMAND] {mesh_sample.key} (0 Remote Subscribers — Egress Skipped)")
             else:
                 print(f"[ALLOW] {mesh_sample.key} (Seq #{seq_num}, Size: {len(payload_bytes)} B)")
@@ -1560,7 +1647,7 @@ class MeshNode:
 
     def on_local_ros_message(self, ros_topic, payload_bytes):
         # Ignore local re-published samples received from mesh receiver or ROSPublisherBridge
-        if self._is_payload_republished(payload_bytes):
+        if self._is_payload_republished(payload_bytes, ros_topic=ros_topic):
             return
 
         is_transform = ros_topic in ("/tf", "/tf_static") or ros_topic.endswith("/tf") or ros_topic.endswith("/tf_static")
@@ -1582,7 +1669,11 @@ class MeshNode:
 
         base_topic = ros_topic
         if not self.registry.exists(base_topic):
-            for t_name in sorted(self.registry.all_topics().keys(), key=len, reverse=True):
+            sorted_keys = getattr(self, '_sorted_topic_keys', None)
+            if sorted_keys is None:
+                sorted_keys = sorted(self.registry.all_topics().keys(), key=len, reverse=True)
+                self._sorted_topic_keys = sorted_keys
+            for t_name in sorted_keys:
                 t_clean = t_name if t_name.startswith("/") else "/" + t_name
                 if ros_topic == t_clean or ros_topic.endswith(t_clean):
                     base_topic = t_name
@@ -1631,12 +1722,20 @@ class MeshNode:
         )
 
         if mesh_sample.allowed:
+            is_hb = is_heartbeat_or_health_topic(ros_topic)
             is_cacheable_latched = any(k in ros_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(ros_topic) or is_rtabmap_3d_cloud_topic(ros_topic)
             if is_cacheable_latched:
                 self.latched_payload_cache[egress_topic] = (payload_bytes, self.my_ip)
-            is_demand_exempt = is_cacheable_latched or any(k in ros_topic for k in ["tf", "clock", "rosout", "parameter_events"])
+            is_demand_exempt = is_cacheable_latched or is_hb or any(k in ros_topic for k in ["tf", "clock", "rosout", "parameter_events"])
             if not is_demand_exempt and hasattr(self.forwarding, "has_subscribers") and not self.forwarding.has_subscribers(egress_topic):
-                print(f"[DEMAND] {mesh_sample.key} (0 Remote Subscribers — Egress Skipped)")
+                now_log = time.monotonic()
+                demand_log = getattr(self, '_last_demand_log', None)
+                if demand_log is None:
+                    demand_log = {}
+                    self._last_demand_log = demand_log
+                if now_log - demand_log.get(mesh_sample.key, 0.0) >= 5.0:
+                    demand_log[mesh_sample.key] = now_log
+                    print(f"[DEMAND] {mesh_sample.key} (0 Remote Subscribers — Egress Skipped)")
             else:
                 print(f"[ALLOW] {mesh_sample.key} (Seq #{seq_num}, Size: {len(payload_bytes)} B)")
                 self.forwarding.forward(mesh_sample)

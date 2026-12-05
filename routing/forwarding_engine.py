@@ -25,7 +25,11 @@ from core.network_models import (
     MAP_CHUNK_THRESHOLD,
     GENERAL_CHUNK_THRESHOLD,
 )
-from ros.topic_database import is_2d_occupancy_grid_topic, is_rtabmap_3d_cloud_topic
+from ros.topic_database import (
+    is_2d_occupancy_grid_topic,
+    is_rtabmap_3d_cloud_topic,
+    is_heartbeat_or_health_topic,
+)
 
 
 class ForwardingEngine:
@@ -84,6 +88,8 @@ class ForwardingEngine:
 
     def has_subscribers(self, ros_topic: str) -> bool:
         """Returns True if any remote subscriber exists on the namespaced OR global Zenoh key."""
+        if is_heartbeat_or_health_topic(ros_topic):
+            return True
         if hasattr(self.session, "has_matching_subscribers"):
             keys = self._all_keys_for(ros_topic)
             for k in list(keys):
@@ -137,7 +143,8 @@ class ForwardingEngine:
         # Exempt latched state topics and system transform infrastructure topics.
         #################################################################
 
-        is_exempt = any(k in sample.key for k in ["robot_description", "tf_static", "tf", "clock", "rosout", "parameter_events"]) or is_2d_occupancy_grid_topic(sample.key)
+        is_hb = is_heartbeat_or_health_topic(sample.key)
+        is_exempt = is_hb or any(k in sample.key for k in ["robot_description", "tf_static", "tf", "clock", "rosout", "parameter_events"]) or is_2d_occupancy_grid_topic(sample.key)
 
         # Collect all Zenoh keys to attempt publishing (namespaced + global)
         all_candidate_keys = self._all_keys_for(sample.key)
@@ -189,7 +196,11 @@ class ForwardingEngine:
             else:
                 keys_to_publish = keys_with_subs
         else:
-            keys_to_publish = all_candidate_keys
+            if is_hb and self.device_ns:
+                ns_hb_keys = [k for k in all_candidate_keys if f"/{self.device_ns}/" in k]
+                keys_to_publish = ns_hb_keys[:1] if ns_hb_keys else all_candidate_keys[:1]
+            else:
+                keys_to_publish = all_candidate_keys
 
         #################################################################
         # Pack payload with sequence metadata header & origin IP
@@ -224,7 +235,7 @@ class ForwardingEngine:
                         packed_payload
                     )
                 if num_frames > 1 and idx + 1 < num_frames:
-                    time.sleep(0.001)
+                    time.sleep(0.003)
 
             self.forwarded_packets += 1
             self.forwarded_bytes += len(sample.payload)

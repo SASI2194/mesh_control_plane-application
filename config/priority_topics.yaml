@@ -131,3 +131,9 @@ priority_topics:
     type: std_msgs/msg/UInt8MultiArray
     priority: 1
     status: ALLOW
+
+  - id: 223
+    name: /imu/heartbeat
+    type: std_msgs/msg/Int32
+    priority: 1
+    status: ALLOW

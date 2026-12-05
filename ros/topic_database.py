@@ -57,6 +57,36 @@ def is_rtabmap_3d_cloud_topic(topic: str) -> bool:
     return any(k in clean for k in ["cloud_obstacles", "cloud_map", "cloud_ground", "octomap"])
 
 
+def is_heartbeat_or_health_topic(topic: str) -> bool:
+    """
+    Checks if a topic or Zenoh key is a heartbeat, health monitor, or aliveness topic
+    (e.g., /heart_beat, /ugv_01/heart_beat, /camera/heartbeat, /motor/heartbeat,
+    /front_camera/heartbeat, /lidar_2d/heartbeat, /sensor_health_status, etc.).
+    These lightweight P1 aliveness indicators must stream at their exact origin rate
+    without demand-suppression delays.
+    """
+    if not topic:
+        return False
+    clean = topic.strip().lower()
+    return "heartbeat" in clean or "heart_beat" in clean or "health_status" in clean or "sensor_health" in clean
+
+
+def is_priority_control_topic(topic: str) -> bool:
+    """
+    Checks if a topic is a lightweight Priority-1 control, heartbeat, health, or status/path topic
+    (excluding heavy camera images, raw point clouds, and compressed media) that must run on an
+    isolated executor so its interval rate is never starved behind 700+ Mbps sensor traffic.
+    """
+    if not topic:
+        return False
+    if is_heartbeat_or_health_topic(topic):
+        return True
+    clean = topic.strip().lower()
+    if any(ex in clean for ex in ["compressed", "image", "point_cloud", "scan", "_cam", "cloud_"]):
+        return False
+    return any(clean == k or clean.endswith(k) for k in ["/rtabmap/info", "/rtabmap/global_path", "/goal_pose", "/cmd_vel"])
+
+
 class TopicRegistry:
 
     def __init__(self, filename="config/topics.yaml", extra_files=None):
