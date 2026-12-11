@@ -39,6 +39,8 @@ from ros.topic_database import (
     is_rtabmap_3d_cloud_topic,
     is_heartbeat_or_health_topic,
     is_priority_control_topic,
+    is_compressed_topic,
+    is_compressed_latched_topic,
 )
 from utils.config_manager import ConfigManager
 from utils.scheduler_logger import SchedulerLogger
@@ -138,7 +140,7 @@ class ROSPublisherBridge:
                     self.topic_types[f"/{fleet_ns}{base_t}"] = msg_class
 
                 is_sys = registry.is_system_topic(topic_name)
-                is_latched = any(k in topic_name for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(topic_name) or is_rtabmap_3d_cloud_topic(topic_name)
+                is_latched = any(k in topic_name for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(topic_name) or is_rtabmap_3d_cloud_topic(topic_name) or is_compressed_latched_topic(topic_name)
                 is_hb = is_heartbeat_or_health_topic(topic_name)
                 
                 topics_to_prereg = []
@@ -189,15 +191,16 @@ class ROSPublisherBridge:
                 for sys_topic in topics_to_prereg:
                     if sys_topic not in self.publishers:
                         pub_durability = DurabilityPolicy.TRANSIENT_LOCAL if is_latched else DurabilityPolicy.VOLATILE
-                        if is_2d_occupancy_grid_topic(sys_topic) or is_rtabmap_3d_cloud_topic(sys_topic):
+                        if is_2d_occupancy_grid_topic(sys_topic) or is_rtabmap_3d_cloud_topic(sys_topic) or is_compressed_latched_topic(sys_topic):
                             pub_depth = 1
                         elif is_latched or "tf" in sys_topic:
                             pub_depth = 100
                         else:
                             pub_depth = 10
+                        pub_reliability = ReliabilityPolicy.BEST_EFFORT if (is_compressed_topic(sys_topic) and not is_compressed_latched_topic(sys_topic)) else ReliabilityPolicy.RELIABLE
                         pub_qos = QoSProfile(
                             depth=pub_depth,
-                            reliability=ReliabilityPolicy.RELIABLE,
+                            reliability=pub_reliability,
                             durability=pub_durability,
                             history=HistoryPolicy.KEEP_LAST
                         )
@@ -299,7 +302,7 @@ class ROSPublisherBridge:
                 if ros_topic in SYSTEM_NAMES or any(ros_topic.endswith(st) for st in SYSTEM_NAMES):
                     is_sys = True
 
-            is_latched_topic = any(k in ros_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(ros_topic) or is_rtabmap_3d_cloud_topic(ros_topic)
+            is_latched_topic = any(k in ros_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(ros_topic) or is_rtabmap_3d_cloud_topic(ros_topic) or is_compressed_latched_topic(ros_topic)
             from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 
             targets_to_publish = []
@@ -367,17 +370,18 @@ class ROSPublisherBridge:
                             targets_to_publish.append(m_cand)
 
             for target_t in targets_to_publish:
-                t_durability = DurabilityPolicy.TRANSIENT_LOCAL if ("static" in target_t or is_latched_topic) else DurabilityPolicy.VOLATILE
+                t_durability = DurabilityPolicy.TRANSIENT_LOCAL if ("static" in target_t or is_latched_topic or is_compressed_latched_topic(target_t)) else DurabilityPolicy.VOLATILE
                 if target_t not in self.publishers:
-                    if is_2d_occupancy_grid_topic(target_t) or is_rtabmap_3d_cloud_topic(target_t):
+                    if is_2d_occupancy_grid_topic(target_t) or is_rtabmap_3d_cloud_topic(target_t) or is_compressed_latched_topic(target_t):
                         pub_depth = 1
                     elif is_transform or "static" in target_t or is_latched_topic:
                         pub_depth = 100
                     else:
                         pub_depth = 10
+                    pub_reliability = ReliabilityPolicy.BEST_EFFORT if (is_compressed_topic(target_t) and not is_compressed_latched_topic(target_t)) else ReliabilityPolicy.RELIABLE
                     pub_qos = QoSProfile(
                         depth=pub_depth,
-                        reliability=ReliabilityPolicy.RELIABLE,
+                        reliability=pub_reliability,
                         durability=t_durability,
                         history=HistoryPolicy.KEEP_LAST
                     )
@@ -463,6 +467,13 @@ class ROSSubscriberBridge:
             self.priority_executor = SingleThreadedExecutor()
             self.priority_executor.add_node(self.priority_node)
 
+            # Dedicated isolated node and executor strictly for compressed namespace topics (/compressed/*)
+            # so compressed streams transmit at exact origin rate without waiting behind 700+ Mbps raw sensors.
+            comp_node_name = f"mesh_control_plane_compressed_transmitter_{device_ns}" if device_ns else "mesh_control_plane_compressed_transmitter"
+            self.compressed_node = rclpy.create_node(comp_node_name)
+            self.compressed_executor = SingleThreadedExecutor()
+            self.compressed_executor.add_node(self.compressed_node)
+
             sensor_sub_qos = QoSProfile(
                 depth=30,
                 reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -526,14 +537,18 @@ class ROSSubscriberBridge:
                 for target_topic in targets_to_sub:
                     if target_topic not in self.subscribers:
                         is_transform_sub = target_topic == "/tf" or target_topic == "/tf_static" or target_topic.endswith("/tf") or target_topic.endswith("/tf_static")
-                        is_latched_sub = any(k in target_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(target_topic) or is_rtabmap_3d_cloud_topic(target_topic)
+                        is_comp_sub = is_compressed_topic(target_topic)
+                        is_comp_latched = is_compressed_latched_topic(target_topic)
+                        is_latched_sub = any(k in target_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(target_topic) or is_rtabmap_3d_cloud_topic(target_topic) or is_comp_latched
                         is_prio_ctrl = is_priority_control_topic(target_topic)
                         sub_durability = DurabilityPolicy.TRANSIENT_LOCAL if is_latched_sub else DurabilityPolicy.VOLATILE
                         sub_reliability = ReliabilityPolicy.RELIABLE if (is_transform_sub or is_latched_sub or is_prio_ctrl) else ReliabilityPolicy.BEST_EFFORT
                         # For dynamic transform (/tf), keep queue depth lean (depth=10) on the dedicated TF node
                         # so transforms are dispatched in real-time (< 1ms) and can never suffer queue buffer lag.
                         # For high-volume 3D clouds and occupancy grid maps, keep depth lean (depth=5) to eliminate RAM exhaustion.
-                        if is_2d_occupancy_grid_topic(target_topic) or is_rtabmap_3d_cloud_topic(target_topic):
+                        if is_comp_latched:
+                            sub_depth = 1
+                        elif is_2d_occupancy_grid_topic(target_topic) or is_rtabmap_3d_cloud_topic(target_topic):
                             sub_depth = 5
                         elif is_latched_sub:
                             sub_depth = 100
@@ -549,6 +564,8 @@ class ROSSubscriberBridge:
                         )
                         if is_transform_sub and hasattr(self, 'tf_node') and self.tf_node:
                             sub_node = self.tf_node
+                        elif is_comp_sub and hasattr(self, 'compressed_node') and self.compressed_node:
+                            sub_node = self.compressed_node
                         elif is_latched_sub and hasattr(self, 'map_node') and self.map_node:
                             sub_node = self.map_node
                         elif is_prio_ctrl and hasattr(self, 'priority_node') and self.priority_node:
@@ -596,8 +613,11 @@ class ROSSubscriberBridge:
             if hasattr(self, 'priority_executor') and self.priority_executor:
                 self.priority_thread = Thread(target=self._priority_spin_loop, daemon=True)
                 self.priority_thread.start()
+            if hasattr(self, 'compressed_executor') and self.compressed_executor:
+                self.compressed_thread = Thread(target=self._compressed_spin_loop, daemon=True)
+                self.compressed_thread.start()
 
-            print(f"[INFO] ROS 2 Native Subscriber Bridge active (Dedicated TF, Map/3D-Cloud & Priority-1 Control nodes, zero-copy raw capture for base + /{device_ns}/...)")
+            print(f"[INFO] ROS 2 Native Subscriber Bridge active (Dedicated TF, Map/3D-Cloud, Priority-1 & Compressed nodes, zero-copy raw capture for base + /{device_ns}/...)")
         except Exception as e:
             print(f"[WARNING] ROS 2 Native Subscriber Bridge initialization warning: {e}")
 
@@ -638,6 +658,16 @@ class ROSSubscriberBridge:
             elif hasattr(self, 'priority_node') and self.priority_node:
                 import rclpy
                 rclpy.spin(self.priority_node)
+        except Exception:
+            pass
+
+    def _compressed_spin_loop(self):
+        try:
+            if hasattr(self, 'compressed_executor') and self.compressed_executor:
+                self.compressed_executor.spin()
+            elif hasattr(self, 'compressed_node') and self.compressed_node:
+                import rclpy
+                rclpy.spin(self.compressed_node)
         except Exception:
             pass
 
@@ -846,6 +876,7 @@ class MeshNode:
 
         # In-memory payload cache for latched state topics (/tf_static, /robot_description, etc.)
         self.latched_payload_cache = {}
+        self._tf_static_transforms_by_key = {}
         self.active_demand_subs = {}
         self.chunk_reassembler = ChunkReassembler()
 
@@ -1036,8 +1067,8 @@ class MeshNode:
                         # Strict safeguard: Never rebroadcast dynamic transform topics (/tf) from cache to prevent TF_OLD_DATA
                         if any(k in cached_topic for k in ["/tf", "tf"]) and "tf_static" not in cached_topic:
                             continue
-                        # Strict safeguard: Never rebroadcast high-volume 3D point cloud topics from periodic cache to prevent bandwidth saturation
-                        if is_rtabmap_3d_cloud_topic(cached_topic):
+                        # Strict safeguard: Never rebroadcast high-volume 3D point cloud or compressed latched topics from periodic cache to prevent bandwidth saturation
+                        if is_rtabmap_3d_cloud_topic(cached_topic) or is_compressed_latched_topic(cached_topic):
                             continue
                         try:
                             self._mark_payload_republished(c_payload, ttl_sec=4.0)
@@ -1354,15 +1385,20 @@ class MeshNode:
                                     continue
                                 if s_name.startswith("transform_listener_impl_") and not (ns_topic == "/tf" or ns_topic.endswith("/tf")):
                                     continue
+                                is_local_sub = self._is_local_subscriber(s_name, s_ns, local_proc_cmds)
                                 if s_ns and hasattr(self, 'my_dev_ns') and self.my_dev_ns and s_ns != self.my_dev_ns:
-                                    if any(s_ns.startswith(prefix) for prefix in ["ugv_", "gcs_"]):
+                                    if s_ns.startswith("ugv_"):
+                                        continue
+                                    # Allow local GCS nodes using unpadded namespace aliases (e.g. /gcs_1/swarm_decompressor on gcs_01)
+                                    # only if verified running locally on this host; reject remote GCS subscribers.
+                                    if s_ns.startswith("gcs_") and not is_local_sub:
                                         continue
 
                                 # If topic targets a remote device, reject subscribers belonging to that target or not running locally
                                 if target_dev_ns and hasattr(self, 'my_dev_ns') and self.my_dev_ns and target_dev_ns != self.my_dev_ns:
                                     if s_ns == target_dev_ns or s_name.startswith(target_dev_ns):
                                         continue
-                                    if not self._is_local_subscriber(s_name, s_ns, local_proc_cmds):
+                                    if not is_local_sub:
                                         continue
 
                                 external_subs.append(s)
@@ -1380,7 +1416,7 @@ class MeshNode:
                                         map_demand_targets.add(target_dev_ns)
                                     else:
                                         has_map_demand = True
-                                if is_rtabmap_3d_cloud_topic(ns_topic) and target_dev_ns and target_dev_ns != getattr(self, 'my_dev_ns', None):
+                                if (is_rtabmap_3d_cloud_topic(ns_topic) or is_compressed_latched_topic(ns_topic)) and target_dev_ns and target_dev_ns != getattr(self, 'my_dev_ns', None):
                                     if not hasattr(self, '_last_cloud_sub_counts'):
                                         self._last_cloud_sub_counts = {}
                                     if not hasattr(self, '_last_latched_sync_req_time'):
@@ -1397,9 +1433,9 @@ class MeshNode:
                                         except Exception:
                                             pass
                             else:
-                                if is_rtabmap_3d_cloud_topic(ns_topic) and hasattr(self, '_last_cloud_sub_counts'):
+                                if (is_rtabmap_3d_cloud_topic(ns_topic) or is_compressed_latched_topic(ns_topic)) and hasattr(self, '_last_cloud_sub_counts'):
                                     self._last_cloud_sub_counts[ns_topic] = 0
-                                is_latched = any(k in zenoh_key for k in ["robot_description", "tf_static", "tf", "map_metadata"]) or is_2d_occupancy_grid_topic(zenoh_key) or is_rtabmap_3d_cloud_topic(zenoh_key) or is_heartbeat_or_health_topic(zenoh_key)
+                                is_latched = any(k in zenoh_key for k in ["robot_description", "tf_static", "tf", "map_metadata"]) or is_2d_occupancy_grid_topic(zenoh_key) or is_rtabmap_3d_cloud_topic(zenoh_key) or is_compressed_latched_topic(zenoh_key) or is_heartbeat_or_health_topic(zenoh_key)
                                 if not is_latched and zenoh_key in self.active_demand_subs:
                                     zenoh_sub = self.active_demand_subs.pop(zenoh_key)
                                     try:
@@ -1445,6 +1481,34 @@ class MeshNode:
                 pass
             time.sleep(0.25)
 
+    def _cache_latched_payload(self, cache_key: str, payload_bytes: bytes, origin_ip: str) -> bytes:
+        """Cache latched payloads; merge /tf_static TFMessage links so multi-node static transforms do not overwrite each other."""
+        if not hasattr(self, 'latched_payload_cache'):
+            self.latched_payload_cache = {}
+        is_tf_static = cache_key == "/tf_static" or cache_key.endswith("/tf_static")
+        if is_tf_static:
+            try:
+                from rclpy.serialization import deserialize_message, serialize_message
+                from tf2_msgs.msg import TFMessage
+
+                msg = deserialize_message(payload_bytes, TFMessage)
+                if hasattr(msg, "transforms") and msg.transforms:
+                    tf_map = getattr(self, "_tf_static_transforms_by_key", None)
+                    if tf_map is None:
+                        tf_map = {}
+                        self._tf_static_transforms_by_key = tf_map
+                    key_map = tf_map.setdefault(cache_key, {})
+                    for tr in msg.transforms:
+                        key_map[(tr.header.frame_id, tr.child_frame_id)] = tr
+                    merged_msg = TFMessage(transforms=list(key_map.values()))
+                    merged_bytes = serialize_message(merged_msg)
+                    self.latched_payload_cache[cache_key] = (merged_bytes, origin_ip)
+                    return merged_bytes
+            except Exception:
+                pass
+        self.latched_payload_cache[cache_key] = (payload_bytes, origin_ip)
+        return payload_bytes
+
     def _deliver_cached_3d_clouds(self, reason: str = "LATCHED SYNC"):
         """Delivers latest locally-cached RTAB-Map 3D clouds ONCE onto the single device-namespaced Zenoh key."""
         if not getattr(self, 'my_dev_ns', None) or not getattr(self, 'forward_session', None) or not self.forward_session.session:
@@ -1470,6 +1534,28 @@ class MeshNode:
                             if num_frames > 1 and idx + 1 < num_frames:
                                 time.sleep(0.003)
                         print(f"[{reason}] Delivered cached 3D cloud {out_key} ({len(c_payload)} B, {num_frames} frame(s)) to remote subscriber")
+                    except Exception:
+                        pass
+                    break
+        for comp_base in ["cloud_obstacles", "map"]:
+            for cand_k in [f"/{self.my_dev_ns}/compressed/{comp_base}", f"/compressed/{comp_base}"]:
+                if cand_k in cache:
+                    c_payload, c_origin = cache[cand_k]
+                    if c_origin != self.my_ip:
+                        continue
+                    try:
+                        out_key = f"filtered/55/{self.my_dev_ns}/compressed/{comp_base}"
+                        frames = MeshSample.encode_transport_frames(
+                            c_payload,
+                            chunk_threshold=MAP_CHUNK_THRESHOLD,
+                        )
+                        num_frames = len(frames)
+                        for idx, frame in enumerate(frames):
+                            packed_c = MeshSample.pack_payload(0, now_t, frame, origin_ip=self.my_ip)
+                            self.forward_session.session.put(out_key, packed_c)
+                            if num_frames > 1 and idx + 1 < num_frames:
+                                time.sleep(0.003)
+                        print(f"[{reason}] Delivered cached compressed map/cloud {out_key} ({len(c_payload)} B, {num_frames} frame(s)) to remote subscriber")
                     except Exception:
                         pass
                     break
@@ -1592,9 +1678,9 @@ class MeshNode:
             if ros_topic:
                 effective_seq = seq_num if seq_num > 0 else None
                 self.bw_monitor.record_rx_sample(ros_topic, len(raw_payload), effective_seq)
-                is_latched = any(k in ros_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(ros_topic) or is_rtabmap_3d_cloud_topic(ros_topic)
+                is_latched = any(k in ros_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(ros_topic) or is_rtabmap_3d_cloud_topic(ros_topic) or is_compressed_latched_topic(ros_topic)
                 if is_latched:
-                    self.latched_payload_cache[ros_topic] = (raw_payload, origin_ip)
+                    raw_payload = self._cache_latched_payload(ros_topic, raw_payload, origin_ip)
 
             # Re-publish original raw ROS 2 payload back onto local Zenoh session for local ROS subscribers
             local_key = key_str[len("filtered/"):]
@@ -1723,9 +1809,10 @@ class MeshNode:
 
         if mesh_sample.allowed:
             is_hb = is_heartbeat_or_health_topic(ros_topic)
-            is_cacheable_latched = any(k in ros_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(ros_topic) or is_rtabmap_3d_cloud_topic(ros_topic)
+            is_cacheable_latched = any(k in ros_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(ros_topic) or is_rtabmap_3d_cloud_topic(ros_topic) or is_compressed_latched_topic(ros_topic)
             if is_cacheable_latched:
-                self.latched_payload_cache[egress_topic] = (payload_bytes, self.my_ip)
+                payload_bytes = self._cache_latched_payload(egress_topic, payload_bytes, self.my_ip)
+                mesh_sample.payload = payload_bytes
             is_demand_exempt = is_cacheable_latched or is_hb or any(k in ros_topic for k in ["tf", "clock", "rosout", "parameter_events"])
             if not is_demand_exempt and hasattr(self.forwarding, "has_subscribers") and not self.forwarding.has_subscribers(egress_topic):
                 now_log = time.monotonic()

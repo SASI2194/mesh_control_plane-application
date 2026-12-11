@@ -87,6 +87,31 @@ def is_priority_control_topic(topic: str) -> bool:
     return any(clean == k or clean.endswith(k) for k in ["/rtabmap/info", "/rtabmap/global_path", "/goal_pose", "/cmd_vel"])
 
 
+def is_compressed_topic(topic: str) -> bool:
+    """
+    Checks if a topic or Zenoh key is a swarm_compression_cpp compressed namespace topic
+    (e.g., /compressed/lidar_point_cloud, /ugv_01/compressed/front_cam, /ugv_01/compressed/map).
+    """
+    if not topic:
+        return False
+    clean = topic.strip().lower()
+    if "compresseddepth" in clean or "theora" in clean:
+        return False
+    return clean.startswith("/compressed/") or "/compressed/" in clean
+
+
+def is_compressed_latched_topic(topic: str) -> bool:
+    """
+    Checks if a compressed topic carries latched map/obstacle state
+    (/compressed/map or /compressed/cloud_obstacles, including namespaced variants).
+    Both swarm_compression_cpp and swarm_decompressor use RELIABLE + TRANSIENT_LOCAL (depth=1).
+    """
+    if not is_compressed_topic(topic):
+        return False
+    clean = topic.strip().rstrip("/").lower()
+    return clean.endswith("/compressed/map") or clean.endswith("/compressed/cloud_obstacles")
+
+
 class TopicRegistry:
 
     def __init__(self, filename="config/topics.yaml", extra_files=None):

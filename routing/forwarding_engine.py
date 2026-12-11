@@ -29,6 +29,8 @@ from ros.topic_database import (
     is_2d_occupancy_grid_topic,
     is_rtabmap_3d_cloud_topic,
     is_heartbeat_or_health_topic,
+    is_compressed_topic,
+    is_compressed_latched_topic,
 )
 
 
@@ -187,7 +189,7 @@ class ForwardingEngine:
             # Only publish to keys that have live subscribers.
             # Never duplicate high-bandwidth 3D cloud payloads across multiple keys:
             # if device-namespaced key has subscribers, publish strictly to device-namespaced key.
-            if is_rtabmap_3d_cloud_topic(sample.key):
+            if is_rtabmap_3d_cloud_topic(sample.key) or is_compressed_topic(sample.key):
                 ns_keys = [k for k in keys_with_subs if self.device_ns and f"/{self.device_ns}/" in k]
                 if ns_keys:
                     keys_to_publish = ns_keys
@@ -209,7 +211,7 @@ class ForwardingEngine:
         #################################################################
 
         origin = sample.origin_ip if sample.origin_ip and sample.origin_ip != "127.0.0.1" else self.my_ip
-        is_map_or_cloud = is_rtabmap_3d_cloud_topic(sample.key) or is_2d_occupancy_grid_topic(sample.key)
+        is_map_or_cloud = is_rtabmap_3d_cloud_topic(sample.key) or is_2d_occupancy_grid_topic(sample.key) or is_compressed_latched_topic(sample.key)
         threshold = MAP_CHUNK_THRESHOLD if is_map_or_cloud else GENERAL_CHUNK_THRESHOLD
         frames = MeshSample.encode_transport_frames(
             sample.payload,
