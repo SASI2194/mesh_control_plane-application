@@ -716,6 +716,17 @@ class TelemetryDataProvider:
             pass
         return None
 
+    def _update_current_hardware_mode(self, live_details):
+        """Updates current_hardware_mode strictly from the primary physical radio wifi2."""
+        for iface in (live_details or {}).get("interfaces", []):
+            if iface.get("name") == "wifi2":
+                mode_str = str(iface.get("mode", "")).upper()
+                if "STATION" in mode_str:
+                    self.current_hardware_mode = "STATION_BRIDGE"
+                elif "AP" in mode_str:
+                    self.current_hardware_mode = "AP"
+                break
+
     def _live_radio_hardware_audit_loop(self):
         """
         Periodically audits ONLY THIS LOCAL DEVICE's NetMetal AX hardware radio interface states
@@ -736,23 +747,19 @@ class TelemetryDataProvider:
                                 import copy
                                 node["wifi_details"] = copy.deepcopy(live_details)
                                 break
-                        # Update live current_hardware_mode from actual hardware interface status
-                        for iface in live_details.get("interfaces", []):
-                            if iface.get("name") in ["wifi2", "wifi2_vap"]:
-                                mode_str = str(iface.get("mode", "")).upper()
-                                if "STATION" in mode_str:
-                                    self.current_hardware_mode = "STATION_BRIDGE"
-                                elif "AP" in mode_str and iface.get("name") == "wifi2":
-                                    self.current_hardware_mode = "AP"
+                        self._update_current_hardware_mode(live_details)
 
-                # 2. Fetch live correlated hardware peers from RouterOS
+                # 2. Fetch live correlated hardware peers & wireless registrations from RouterOS
                 try:
                     from hardware.routeros_client import RouterOSClient
                     client = RouterOSClient(host=local_radio_ip)
                     hw_peers = client.get_correlated_hardware_peers()
-                    if hw_peers is not None:
-                        with self.lock:
+                    wifi_regs = client.get_registration_table()
+                    with self.lock:
+                        if hw_peers is not None:
                             self.local_hw_peers = hw_peers
+                        if wifi_regs is not None:
+                            self.local_wifi_reg_count = len(wifi_regs)
                 except Exception:
                     pass
             except Exception:
@@ -833,16 +840,98 @@ class TelemetryDataProvider:
 
         return priority, interval
 
-    def _get_physical_interface_traffic_rate(self):
+    TRAFFIC_ACTIVE_THRESHOLD_KBPS = 20.0
+
+    def _get_netmetal_interfaces(self, my_ip=None):
+        """
+        Resolves the local physical network interface(s) connected to the configured
+        NetMetal AX radio IP (from config/routeros.yaml / config/failover.yaml).
+        Excludes unrelated host interfaces (e.g., Wi-Fi management NICs like wlp2s0).
+        """
+        now = time.time()
+        my_ip = my_ip or self._get_this_machine_ip()
+        radio_ip_map = self._get_radio_ip_map()
+        local_radio_ip = radio_ip_map.get(my_ip)
+
+        cache_key = (my_ip, local_radio_ip)
+        cached = getattr(self, "_netmetal_ifaces_cache", None)
+        if cached and cached.get("key") == cache_key and (now - cached.get("ts", 0.0)) < 5.0:
+            return set(cached["ifaces"])
+
+        ifaces = set()
+
+        # 1. Exact kernel route lookup to the configured NetMetal AX radio IP
+        if local_radio_ip:
+            try:
+                res = subprocess.run(
+                    ["ip", "route", "get", str(local_radio_ip)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=1.0,
+                )
+                if res.returncode == 0:
+                    tokens = res.stdout.split()
+                    if "dev" in tokens:
+                        idx = tokens.index("dev")
+                        if idx + 1 < len(tokens):
+                            dev = tokens[idx + 1].strip()
+                            if dev and dev != "lo":
+                                ifaces.add(dev)
+            except Exception:
+                pass
+
+        # 2. Match interfaces bound to host_ip or configured NetMetal/mesh subnet prefix
+        subnet_prefixes = set()
+        for r_ip in radio_ip_map.values():
+            parts = str(r_ip).split(".")
+            if len(parts) == 4:
+                subnet_prefixes.add(".".join(parts[:3]) + ".")
+        if my_ip and len(str(my_ip).split(".")) == 4:
+            subnet_prefixes.add(".".join(str(my_ip).split(".")[:3]) + ".")
+
+        try:
+            res = subprocess.run(
+                ["ip", "-o", "-4", "addr", "show"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1.0,
+            )
+            if res.returncode == 0:
+                for line in res.stdout.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 4 and parts[2] == "inet":
+                        dev = parts[1].strip()
+                        addr = parts[3].split("/")[0].strip()
+                        if not dev or dev == "lo":
+                            continue
+                        if my_ip and addr == my_ip:
+                            ifaces.add(dev)
+                        elif not ifaces and any(addr.startswith(pfx) for pfx in subnet_prefixes):
+                            ifaces.add(dev)
+        except Exception:
+            pass
+
+        self._netmetal_ifaces_cache = {"key": cache_key, "ts": now, "ifaces": frozenset(ifaces)}
+        return ifaces
+
+    def _get_physical_interface_traffic_rate(self, my_ip=None):
         """
         RULE 13 COMPLIANCE:
         Reads /proc/net/dev to calculate real-time incoming and outgoing network traffic rate (kB/s)
-        across all physical interfaces (excluding loopback).
+        STRICTLY across the local physical interface(s) connected to the configured NetMetal AX radio IP.
         Returns rate in kB/s.
         """
         now = time.time()
+        target_ifaces = self._get_netmetal_interfaces(my_ip=my_ip)
+        if not target_ifaces:
+            self._last_traffic_rate_kBps = 0.0
+            return 0.0
+
         last_t = getattr(self, "_last_traffic_check_time", 0.0)
         last_bytes = getattr(self, "_last_traffic_total_bytes", 0)
+        last_ifaces = getattr(self, "_last_traffic_ifaces", None)
         total_bytes = 0
         try:
             with open("/proc/net/dev", "r") as f:
@@ -850,7 +939,7 @@ class TelemetryDataProvider:
                     parts = line.strip().split(":")
                     if len(parts) == 2:
                         iface = parts[0].strip()
-                        if iface == "lo":
+                        if iface == "lo" or iface not in target_ifaces:
                             continue
                         fields = parts[1].split()
                         if len(fields) >= 9:
@@ -860,13 +949,15 @@ class TelemetryDataProvider:
         except Exception:
             return 0.0
 
-        if last_t == 0.0 or last_bytes == 0:
+        if last_t == 0.0 or last_bytes == 0 or last_ifaces != frozenset(target_ifaces):
             self._last_traffic_check_time = now
             self._last_traffic_total_bytes = total_bytes
+            self._last_traffic_ifaces = frozenset(target_ifaces)
+            self._last_traffic_rate_kBps = 0.0
             return 0.0
 
         dt = now - last_t
-        if dt <= 0.0:
+        if dt < 0.5:
             return getattr(self, "_last_traffic_rate_kBps", 0.0)
 
         delta_bytes = max(0, total_bytes - last_bytes)
@@ -874,6 +965,7 @@ class TelemetryDataProvider:
 
         self._last_traffic_check_time = now
         self._last_traffic_total_bytes = total_bytes
+        self._last_traffic_ifaces = frozenset(target_ifaces)
         self._last_traffic_rate_kBps = rate_kBps
         return rate_kBps
 
@@ -881,7 +973,7 @@ class TelemetryDataProvider:
         """
         RULE 13 COMPLIANCE:
         Checks whether this device is actively connected to the network via:
-        1. Physical network interface throughput (/proc/net/dev >= 10.0 kB/s)
+        1. NetMetal AX physical interface throughput (/proc/net/dev >= 20.0 kB/s)
         2. NetMetal AX wireless registration table (active associated clients or AP link)
         3. Active remote node application heartbeats in self.node_activity
         """
@@ -890,19 +982,27 @@ class TelemetryDataProvider:
         if not my_ip:
             my_ip = self._get_this_machine_ip()
 
-        # 1. Check physical interface throughput (e.g. LiDAR streaming, telemetry)
-        traffic_rate = self._get_physical_interface_traffic_rate()
-        if traffic_rate >= 10.0:
-            return True, f"Active physical network traffic ({traffic_rate:.1f} kB/s)"
+        # 1. Check NetMetal-connected physical interface throughput (e.g. LiDAR streaming, telemetry)
+        traffic_rate = self._get_physical_interface_traffic_rate(my_ip=my_ip)
+        if traffic_rate >= self.TRAFFIC_ACTIVE_THRESHOLD_KBPS:
+            return True, f"Active NetMetal port traffic ({traffic_rate:.1f} kB/s)"
 
-        # 2. Check active hardware peers on NetMetal AX (associated wireless clients)
-        raw_hw_peers = getattr(self, "local_hw_peers", []) or []
-        remote_hw_peers = [
-            p for p in raw_hw_peers
-            if isinstance(p, dict) and p.get("ip") != my_ip and p.get("ip") not in local_ips
-        ]
-        if len(remote_hw_peers) > 0:
-            return True, f"Active NetMetal AX Wi-Fi registration ({len(remote_hw_peers)} peer(s))"
+        # 2. Check active wireless registrations on NetMetal AX (exclude wired ether1/bridge neighbors)
+        wifi_reg_count = getattr(self, "local_wifi_reg_count", None)
+        if wifi_reg_count is not None:
+            if wifi_reg_count > 0:
+                return True, f"Active NetMetal AX Wi-Fi registration ({wifi_reg_count} peer(s))"
+        else:
+            raw_hw_peers = getattr(self, "local_hw_peers", []) or []
+            remote_hw_peers = [
+                p for p in raw_hw_peers
+                if isinstance(p, dict)
+                and p.get("ip") != my_ip
+                and p.get("ip") not in local_ips
+                and (not p.get("interface") or str(p.get("interface")).startswith("wifi"))
+            ]
+            if len(remote_hw_peers) > 0:
+                return True, f"Active NetMetal AX Wi-Fi registration ({len(remote_hw_peers)} peer(s))"
 
         # 3. Check recent remote application heartbeat / topic activity
         if hasattr(self, "node_activity"):
@@ -910,20 +1010,21 @@ class TelemetryDataProvider:
                 if ip != my_ip and ip not in local_ips and (now - t) <= 30.0:
                     return True, f"Active remote peer heartbeat from {ip}"
 
-        return False, "No active network traffic, hardware link, or peer heartbeat detected"
+        return False, "No active NetMetal port traffic, hardware link, or peer heartbeat detected"
 
     def _handle_disconnected_30s_probe(self, my_ip, switching_interval=60.0):
         """
-        Manages strict AP <-> STATION-BRIDGE search probe cycle for isolated nodes.
+        Manages strict STATION-BRIDGE <-> AP search probe cycle for isolated nodes.
         RULE 13 COMPLIANCE:
         - If device is actively connected to the network, switching/toggling is STRICTLY PROHIBITED.
         - Timer is immediately reset to 0.0.
         - Disconnected state must persist for at least 15 consecutive seconds before any probe timer runs.
-        - When truly disconnected, any device (including GCS-01) toggles on rank-staggered interval to search.
+        - When truly disconnected, nodes start in STATION-BRIDGE (listening for their rank-staggered
+          switching_interval_seconds) before promoting to AP and alternating on switching_interval.
         """
         now = time.time()
         state_start = getattr(self, "_probe_state_start", 0.0)
-        current_state = getattr(self, "_probe_state", "AP")
+        current_state = getattr(self, "_probe_state", "STATION_BRIDGE")
         last_disconnected_time = getattr(self, "_last_disconnected_time", 0.0)
 
         # RULE 13 CONDITION B: If actively connected to network, TOGGLING IS STRICTLY PROHIBITED
@@ -946,8 +1047,8 @@ class TelemetryDataProvider:
         # Device is genuinely disconnected from the network (> 15 seconds)
         if state_start == 0.0:
             self._probe_state_start = now
-            self._probe_state = "AP"
-            self._promote_local_radio_hardware()
+            self._probe_state = "STATION_BRIDGE"
+            self._demote_local_radio_hardware()
             return
 
         elapsed = now - state_start
@@ -962,20 +1063,20 @@ class TelemetryDataProvider:
                 return
 
             self._probe_state_start = now
-            if current_state == "AP":
-                self._probe_state = "STATION_BRIDGE"
-                print(f"[{int(switching_interval)}S PROBE DWELL] {int(switching_interval)}s AP phase completed for {my_ip}. Toggling to FULL {int(switching_interval)}s STATION-BRIDGE scan probe...")
-                self._demote_local_radio_hardware(force=True)
-            else:
+            if current_state == "STATION_BRIDGE":
                 self._probe_state = "AP"
                 print(f"[{int(switching_interval)}S PROBE DWELL] {int(switching_interval)}s STATION-BRIDGE scan probe completed for {my_ip}. Toggling to FULL {int(switching_interval)}s MASTER AP beaconing...")
                 self._promote_local_radio_hardware(force=True)
+            else:
+                self._probe_state = "STATION_BRIDGE"
+                print(f"[{int(switching_interval)}S PROBE DWELL] {int(switching_interval)}s AP phase completed for {my_ip}. Toggling to FULL {int(switching_interval)}s STATION-BRIDGE scan probe...")
+                self._demote_local_radio_hardware(force=True)
         else:
             # Maintain current probe state for FULL switching_interval duration without premature switching
-            if current_state == "AP":
-                self._promote_local_radio_hardware()
-            else:
+            if current_state == "STATION_BRIDGE":
                 self._demote_local_radio_hardware()
+            else:
+                self._promote_local_radio_hardware()
 
     def _master_ap_failover_election_loop(self):
         """
@@ -1009,12 +1110,19 @@ class TelemetryDataProvider:
                     has_remote_peers = len(remote_online_nodes) > 0
 
                     local_ips = self._get_local_ips()
-                    raw_hw_peers = getattr(self, "local_hw_peers", []) or []
-                    remote_hw_peers = [
-                        p for p in raw_hw_peers
-                        if isinstance(p, dict) and p.get("ip") != my_ip and p.get("ip") not in local_ips
-                    ]
-                    has_remote_hw_peers = len(remote_hw_peers) > 0
+                    wifi_reg_count = getattr(self, "local_wifi_reg_count", None)
+                    if wifi_reg_count is not None:
+                        has_remote_hw_peers = wifi_reg_count > 0
+                    else:
+                        raw_hw_peers = getattr(self, "local_hw_peers", []) or []
+                        remote_hw_peers = [
+                            p for p in raw_hw_peers
+                            if isinstance(p, dict)
+                            and p.get("ip") != my_ip
+                            and p.get("ip") not in local_ips
+                            and (not p.get("interface") or str(p.get("interface")).startswith("wifi"))
+                        ]
+                        has_remote_hw_peers = len(remote_hw_peers) > 0
 
                     # 1. Determine all ONLINE node IDs across the entire mesh (both local and remote)
                     online_node_ids = [n["id"] for n in self.nodes if n.get("status") == "ONLINE"]
@@ -1080,6 +1188,16 @@ class TelemetryDataProvider:
                         if not is_connected:
                             # Isolated device with 0 network connection -> Run rank-staggered search probe cycle
                             self._handle_disconnected_30s_probe(my_ip, switching_interval)
+                        elif (
+                            getattr(self, "current_hardware_mode", None) == "STATION_BRIDGE"
+                            and has_remote_hw_peers
+                            and not has_remote_peers
+                        ):
+                            # RULE 13 CONDITION E: Newly associated as STATION-BRIDGE client to an existing AP;
+                            # hold STATION-BRIDGE briefly until remote Zenoh heartbeats confirm link before handoff.
+                            self._probe_state_start = 0.0
+                            self._last_disconnected_time = 0.0
+                            self._probe_state = "STATION_BRIDGE"
                         else:
                             # Master AP with active network connection -> LOCK IN MASTER AP MODE!
                             self._probe_state_start = 0.0
@@ -1212,7 +1330,6 @@ class TelemetryDataProvider:
                 self.current_hardware_mode = "STATION_BRIDGE"
             print(f"[HARDWARE DEMOTION RESULT] {res}")
         except Exception as e:
-            print(f"[HARDWARE DEMOTION ERROR] {e}")
             print(f"[HARDWARE DEMOTION ERROR] {e}")
 
     def get_system_summary(self):

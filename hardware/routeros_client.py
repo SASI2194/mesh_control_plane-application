@@ -526,10 +526,9 @@ class RouterOSClient:
         - Step 1: wifi2_vap / wifi2_vsb (Virtual slave interfaces) -> Mode: station-bridge FIRST
         - Step 2: wifi2 (Physical 5GHz radio) -> Mode: ap SECOND
         """
-        s_vap = self._rest_set_wifi_interface("wifi2_vap", mode="station-bridge", disabled=False)
-        s_vsb = self._rest_set_wifi_interface("wifi2_vsb", mode="station-bridge", disabled=False)
-        s_master = self._rest_set_wifi_interface("wifi2", mode="ap", disabled=False)
-        return s_master or s_vap or s_vsb
+        self._rest_set_wifi_interface("wifi2_vap", mode="station-bridge", disabled=False)
+        self._rest_set_wifi_interface("wifi2_vsb", mode="station-bridge", disabled=False)
+        return self._rest_set_wifi_interface("wifi2", mode="ap", disabled=False)
 
     def demote_to_station_bridge(self, ssid="test_device"):
         """
@@ -538,6 +537,6 @@ class RouterOSClient:
         - Step 2: wifi2_vap / wifi2_vsb (Virtual slave interfaces) -> Mode: ap SECOND
         """
         s_master = self._rest_set_wifi_interface("wifi2", mode="station-bridge", disabled=False)
-        s_vap = self._rest_set_wifi_interface("wifi2_vap", mode="ap", disabled=False)
-        s_vsb = self._rest_set_wifi_interface("wifi2_vsb", mode="ap", disabled=False)
-        return s_master or s_vap or s_vsb
+        self._rest_set_wifi_interface("wifi2_vap", mode="ap", disabled=False)
+        self._rest_set_wifi_interface("wifi2_vsb", mode="ap", disabled=False)
+        return s_master

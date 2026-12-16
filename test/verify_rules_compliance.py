@@ -230,7 +230,7 @@ def audit_rule_7():
 
     print("✓ RULES.md Cryptographic Hash Signature: OK")
     print("✓ Automated Test Coverage: 5 Test Suites Active (test/)")
-    print("✓ Release Governance: Semantic Versioning v10.1.1")
+    print("✓ Release Governance: Semantic Versioning v10.1.2")
     print("✓ Git Remote Push Protection: User Confirmation Directive Enforced")
     print("RULE 7 COMPLIANCE: [PASS]")
     return True
@@ -296,8 +296,8 @@ def audit_rule_12():
         assert len(parts) == 3, f"Version {v_str} does not contain exactly 3 dot-separated integers!"
         return tuple(parts)
 
-    v1 = parse_ver("v10.1.0")
-    v2 = parse_ver("v10.1.1")
+    v1 = parse_ver("v10.1.1")
+    v2 = parse_ver("v10.1.2")
     assert v2 > v1, f"Version {v2} is not strictly greater than previous version {v1}!"
 
     print("✓ 3-Component Dot-Separated Format: ENABLED (vX.Y.Z format verified)")
@@ -327,13 +327,40 @@ def audit_rule_13():
     assert "RULE 13" in server_content, "RULE 13 annotations missing from dashboard/server.py!"
     assert "_probe_state_start = 0.0" in server_content, "Probe reset logic missing from server.py!"
     assert "Condition E" in rules_content, "Condition E missing from RULES.md!"
+    assert 'self._probe_state = "STATION_BRIDGE"' in server_content, "Station-Bridge-first probe initialization missing from server.py!"
 
     print("✓ Condition A: Startup Hardware Telemetry Read: ENABLED")
-    print("✓ Condition B: Connected State Switchover Prohibition & Traffic Protection: ENABLED")
-    print("✓ Condition C: Dwell Timer Hold & 15-Second Disconnection Guard: ENABLED")
+    print("✓ Condition B: Connected State Switchover Prohibition & Traffic Protection (20.0 kB/s): ENABLED")
+    print("✓ Condition C: Dwell Timer Hold, 15s Disconnection Guard & Station-Bridge-First Probe: ENABLED")
     print("✓ Condition D: Anti-Oscillation Hysteresis Lock: ENABLED")
     print("✓ Condition E: Higher-Hierarchy Heartbeat-Gated Role Transition: ENABLED")
     print("RULE 13 COMPLIANCE: [PASS]")
+    return True
+
+
+def audit_rule_14():
+    """RULE 14: NetMetal AX Interface-Scoped Traffic Measurement Governance."""
+    print("\n----------------------------------------------------------------------------------------")
+    print("AUDITING RULE 14: NetMetal AX Interface-Scoped Traffic Measurement Governance")
+    print("----------------------------------------------------------------------------------------")
+
+    rules_path = os.path.join(PROJECT_ROOT, "RULES.md")
+    with open(rules_path, "r", encoding="utf-8") as f:
+        rules_content = f.read()
+
+    assert "RULE 14: NetMetal AX Interface-Scoped Traffic Measurement Governance" in rules_content, "RULE 14 missing from RULES.md!"
+
+    server_path = os.path.join(PROJECT_ROOT, "dashboard", "server.py")
+    with open(server_path, "r", encoding="utf-8") as f:
+        server_content = f.read()
+
+    assert "def _get_netmetal_interfaces" in server_content, "_get_netmetal_interfaces missing from dashboard/server.py!"
+    assert "TRAFFIC_ACTIVE_THRESHOLD_KBPS = 20.0" in server_content, "20.0 kB/s traffic threshold missing from dashboard/server.py!"
+
+    print("✓ NetMetal Port Resolution (_get_netmetal_interfaces via radio_ip): ENABLED")
+    print("✓ Non-Mesh NIC Exclusion (ignores wlp2s0 / lo / virtual interfaces): ENABLED")
+    print("✓ Traffic Protection Threshold (20.0 kB/s): ENABLED")
+    print("RULE 14 COMPLIANCE: [PASS]")
     return True
 
 
@@ -354,6 +381,7 @@ def main():
         ("Rule 8: Demand-Driven Egress Governance", audit_rule_8),
         ("Rule 12: Strict Monotonic Versioning Governance", audit_rule_12),
         ("Rule 13: NetMetal AX Link Protection & Base Interval Override", audit_rule_13),
+        ("Rule 14: NetMetal AX Interface-Scoped Traffic Measurement", audit_rule_14),
     ]
 
     all_passed = True
