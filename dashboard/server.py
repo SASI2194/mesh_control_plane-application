@@ -841,6 +841,8 @@ class TelemetryDataProvider:
         return priority, interval
 
     TRAFFIC_ACTIVE_THRESHOLD_KBPS = 20.0
+    MIN_TRAFFIC_SAMPLE_INTERVAL_SEC = 2.0
+    ACTIVE_HEARTBEAT_TIMEOUT_SEC = 3.0
 
     def _get_netmetal_interfaces(self, my_ip=None):
         """
@@ -918,20 +920,29 @@ class TelemetryDataProvider:
 
     def _get_physical_interface_traffic_rate(self, my_ip=None):
         """
-        RULE 13 COMPLIANCE:
+        RULE 13 & RULE 14 COMPLIANCE:
         Reads /proc/net/dev to calculate real-time incoming and outgoing network traffic rate (kB/s)
         STRICTLY across the local physical interface(s) connected to the configured NetMetal AX radio IP.
-        Returns rate in kB/s.
+        Samples over at least MIN_TRAFFIC_SAMPLE_INTERVAL_SEC (2.0s) under self.lock so concurrent
+        1 Hz status calls and 2s RouterOS polling bursts cannot trigger false single-second spikes.
         """
         now = time.time()
         target_ifaces = self._get_netmetal_interfaces(my_ip=my_ip)
-        if not target_ifaces:
-            self._last_traffic_rate_kBps = 0.0
-            return 0.0
+        with self.lock:
+            if not target_ifaces:
+                self._last_traffic_rate_kBps = 0.0
+                return 0.0
 
-        last_t = getattr(self, "_last_traffic_check_time", 0.0)
-        last_bytes = getattr(self, "_last_traffic_total_bytes", 0)
-        last_ifaces = getattr(self, "_last_traffic_ifaces", None)
+            last_t = getattr(self, "_last_traffic_check_time", 0.0)
+            last_bytes = getattr(self, "_last_traffic_total_bytes", 0)
+            last_ifaces = getattr(self, "_last_traffic_ifaces", None)
+            if (
+                last_t > 0.0
+                and last_ifaces == frozenset(target_ifaces)
+                and (now - last_t) < self.MIN_TRAFFIC_SAMPLE_INTERVAL_SEC
+            ):
+                return getattr(self, "_last_traffic_rate_kBps", 0.0)
+
         total_bytes = 0
         try:
             with open("/proc/net/dev", "r") as f:
@@ -949,25 +960,30 @@ class TelemetryDataProvider:
         except Exception:
             return 0.0
 
-        if last_t == 0.0 or last_bytes == 0 or last_ifaces != frozenset(target_ifaces):
+        with self.lock:
+            last_t = getattr(self, "_last_traffic_check_time", 0.0)
+            last_bytes = getattr(self, "_last_traffic_total_bytes", 0)
+            last_ifaces = getattr(self, "_last_traffic_ifaces", None)
+
+            if last_t == 0.0 or last_bytes == 0 or last_ifaces != frozenset(target_ifaces):
+                self._last_traffic_check_time = now
+                self._last_traffic_total_bytes = total_bytes
+                self._last_traffic_ifaces = frozenset(target_ifaces)
+                self._last_traffic_rate_kBps = 0.0
+                return 0.0
+
+            dt = now - last_t
+            if dt < self.MIN_TRAFFIC_SAMPLE_INTERVAL_SEC:
+                return getattr(self, "_last_traffic_rate_kBps", 0.0)
+
+            delta_bytes = max(0, total_bytes - last_bytes)
+            rate_kBps = (delta_bytes / dt) / 1024.0
+
             self._last_traffic_check_time = now
             self._last_traffic_total_bytes = total_bytes
             self._last_traffic_ifaces = frozenset(target_ifaces)
-            self._last_traffic_rate_kBps = 0.0
-            return 0.0
-
-        dt = now - last_t
-        if dt < 0.5:
-            return getattr(self, "_last_traffic_rate_kBps", 0.0)
-
-        delta_bytes = max(0, total_bytes - last_bytes)
-        rate_kBps = (delta_bytes / dt) / 1024.0
-
-        self._last_traffic_check_time = now
-        self._last_traffic_total_bytes = total_bytes
-        self._last_traffic_ifaces = frozenset(target_ifaces)
-        self._last_traffic_rate_kBps = rate_kBps
-        return rate_kBps
+            self._last_traffic_rate_kBps = rate_kBps
+            return rate_kBps
 
     def is_actively_connected_to_network(self, my_ip=None):
         """
@@ -1004,13 +1020,42 @@ class TelemetryDataProvider:
             if len(remote_hw_peers) > 0:
                 return True, f"Active NetMetal AX Wi-Fi registration ({len(remote_hw_peers)} peer(s))"
 
-        # 3. Check recent remote application heartbeat / topic activity
-        if hasattr(self, "node_activity"):
-            for ip, t in self.node_activity.items():
-                if ip != my_ip and ip not in local_ips and (now - t) <= 30.0:
-                    return True, f"Active remote peer heartbeat from {ip}"
+        # 3. Check recent remote application heartbeat / topic activity (fast 3.0s expiry)
+        with self.lock:
+            activity_items = list(self.node_activity.items()) if hasattr(self, "node_activity") else []
+        for ip, t in activity_items:
+            if ip != my_ip and ip not in local_ips and (now - t) <= self.ACTIVE_HEARTBEAT_TIMEOUT_SEC:
+                return True, f"Active remote peer heartbeat from {ip}"
 
         return False, "No active NetMetal port traffic, hardware link, or peer heartbeat detected"
+
+    def get_local_link_and_ap_status(self, my_ip=None):
+        """
+        Returns integer status flags (1 or 0) for local ROS 2 telemetry topics:
+        - active_network: 1 if is_actively_connected_to_network() is True, else 0
+        - ap_status: 1 if this device's NetMetal AX wifi2 radio is in AP mode, else 0
+        """
+        if not my_ip:
+            my_ip = self._get_this_machine_ip()
+
+        is_connected, _ = self.is_actively_connected_to_network(my_ip)
+        active_network = 1 if is_connected else 0
+
+        hw_mode = getattr(self, "current_hardware_mode", None)
+        if hw_mode is None:
+            try:
+                radio_ip_map = self._get_radio_ip_map()
+                local_radio_ip = radio_ip_map.get(my_ip)
+                if local_radio_ip:
+                    live_details = self._fetch_radio_interfaces(local_radio_ip)
+                    if live_details and live_details.get("total_interfaces", 0) > 0:
+                        self._update_current_hardware_mode(live_details)
+                        hw_mode = getattr(self, "current_hardware_mode", None)
+            except Exception:
+                pass
+
+        ap_status = 1 if hw_mode == "AP" else 0
+        return active_network, ap_status
 
     def _handle_disconnected_30s_probe(self, my_ip, switching_interval=60.0):
         """

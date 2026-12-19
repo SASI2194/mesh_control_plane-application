@@ -84,20 +84,29 @@ class TestFailoverLinkProtection(unittest.TestCase):
             "enp3s0: 10000 10 0 0 0 0 0 0 2000 10 0 0 0 0 0 0\n"
             "wlp2s0: 10000 10 0 0 0 0 0 0 2000 10 0 0 0 0 0 0\n"
         )
-        # +1s: enp3s0 increases by 15 kB (15360 B < 20 kB/s), while wlp2s0 spikes by 500 kB
-        proc_t1 = (
+        # +0.6s sub-interval burst: enp3s0 increases by 15 kB (15360 B -> 25 kB/s if divided by 0.6s)
+        # Must NOT spike; must keep cached 0.0 kB/s until >= 2.0s sample window elapses.
+        proc_t_sub = (
             "Inter-|   Receive | Transmit\n"
             " face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n"
             "    lo: 200000 200 0 0 0 0 0 0 200000 200 0 0 0 0 0 0\n"
             "enp3s0: 22000 20 0 0 0 0 0 0 5360 20 0 0 0 0 0 0\n"
             "wlp2s0: 512000 200 0 0 0 0 0 0 12000 50 0 0 0 0 0 0\n"
         )
-        # +2s: enp3s0 increases by 25 kB (25600 B >= 20 kB/s)
+        # +2.0s: enp3s0 total increase over 2.0s is 30 kB (30720 B -> 15.0 kB/s < 20.0 kB/s)
+        proc_t1 = (
+            "Inter-|   Receive | Transmit\n"
+            " face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n"
+            "    lo: 200000 200 0 0 0 0 0 0 200000 200 0 0 0 0 0 0\n"
+            "enp3s0: 32000 30 0 0 0 0 0 0 10720 30 0 0 0 0 0 0\n"
+            "wlp2s0: 512000 200 0 0 0 0 0 0 12000 50 0 0 0 0 0 0\n"
+        )
+        # +4.0s: enp3s0 increases by 50 kB over 2.0s (51200 B -> 25.0 kB/s >= 20.0 kB/s)
         proc_t2 = (
             "Inter-|   Receive | Transmit\n"
             " face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n"
             "    lo: 200000 200 0 0 0 0 0 0 200000 200 0 0 0 0 0 0\n"
-            "enp3s0: 42000 40 0 0 0 0 0 0 10960 40 0 0 0 0 0 0\n"
+            "enp3s0: 72000 50 0 0 0 0 0 0 21920 50 0 0 0 0 0 0\n"
             "wlp2s0: 512000 200 0 0 0 0 0 0 12000 50 0 0 0 0 0 0\n"
         )
 
@@ -107,19 +116,42 @@ class TestFailoverLinkProtection(unittest.TestCase):
             connected, _ = p.is_actively_connected_to_network("192.168.3.71")
             self.assertFalse(connected)
 
-        with patch("dashboard.server.time.time", return_value=1001.0), patch(
+        with patch("dashboard.server.time.time", return_value=1000.6), patch(
+            "builtins.open", return_value=io.StringIO(proc_t_sub)
+        ):
+            connected, _ = p.is_actively_connected_to_network("192.168.3.71")
+            self.assertFalse(connected)
+            self.assertEqual(p._last_traffic_rate_kBps, 0.0)
+
+        with patch("dashboard.server.time.time", return_value=1002.0), patch(
             "builtins.open", return_value=io.StringIO(proc_t1)
         ):
             connected, _ = p.is_actively_connected_to_network("192.168.3.71")
             self.assertFalse(connected)
             self.assertAlmostEqual(p._last_traffic_rate_kBps, 15.0, places=2)
 
-        with patch("dashboard.server.time.time", return_value=1002.0), patch(
+        with patch("dashboard.server.time.time", return_value=1004.0), patch(
             "builtins.open", return_value=io.StringIO(proc_t2)
         ):
             connected, reason = p.is_actively_connected_to_network("192.168.3.71")
             self.assertTrue(connected)
             self.assertIn("25.0 kB/s", reason)
+
+    def test_heartbeat_expiry_updates_active_network_quickly(self):
+        p = _make_provider()
+        p._get_physical_interface_traffic_rate = MagicMock(return_value=0.0)
+        p._get_local_ips = MagicMock(return_value={"127.0.0.1", "192.168.3.71"})
+        p.local_wifi_reg_count = 0
+        p.node_activity = {"192.168.3.65": 1000.0}
+
+        with patch("dashboard.server.time.time", return_value=1002.0):
+            connected, _ = p.is_actively_connected_to_network("192.168.3.71")
+            self.assertTrue(connected)
+
+        # Past 3.0s heartbeat timeout -> active network drops immediately without waiting 30s
+        with patch("dashboard.server.time.time", return_value=1004.0):
+            connected, _ = p.is_actively_connected_to_network("192.168.3.71")
+            self.assertFalse(connected)
 
     def test_traffic_rate_returns_zero_when_no_netmetal_interface(self):
         p = _make_provider()
@@ -222,6 +254,63 @@ class TestFailoverLinkProtection(unittest.TestCase):
         connected, reason = p.is_actively_connected_to_network("192.168.3.65")
         self.assertTrue(connected)
         self.assertIn("Wi-Fi registration", reason)
+
+    def test_get_local_link_and_ap_status_flags(self):
+        p = _make_provider()
+
+        p.is_actively_connected_to_network = MagicMock(return_value=(True, "connected"))
+        p.current_hardware_mode = "AP"
+        self.assertEqual(p.get_local_link_and_ap_status("192.168.3.71"), (1, 1))
+
+        p.current_hardware_mode = "STATION_BRIDGE"
+        self.assertEqual(p.get_local_link_and_ap_status("192.168.3.71"), (1, 0))
+
+        p.is_actively_connected_to_network = MagicMock(return_value=(False, "disconnected"))
+        self.assertEqual(p.get_local_link_and_ap_status("192.168.3.71"), (0, 0))
+
+        p.current_hardware_mode = "AP"
+        self.assertEqual(p.get_local_link_and_ap_status("192.168.3.71"), (0, 1))
+
+    def test_publish_device_status_topics_are_device_namespaced_only(self):
+        from mesh_node import ROSPublisherBridge
+        from ros.topic_database import TopicRegistry
+
+        registry = TopicRegistry()
+        bridge = ROSPublisherBridge(registry, device_ns="ugv_01")
+        try:
+            self.assertEqual(bridge._status_topics["active_network"], ["/ugv_01/mesh_active_network"])
+            self.assertEqual(bridge._status_topics["ap_status"], ["/ugv_01/mesh_ap_status"])
+            self.assertIn("/ugv_01/mesh_active_network", bridge.publishers)
+            self.assertIn("/ugv_01/mesh_ap_status", bridge.publishers)
+            self.assertNotIn("/mesh_active_network", bridge.publishers)
+            self.assertNotIn("/mesh_ap_status", bridge.publishers)
+        finally:
+            try:
+                if bridge.executor:
+                    bridge.executor.shutdown()
+                if bridge.node:
+                    bridge.node.destroy_node()
+            except Exception:
+                pass
+
+        # Also verify publish_device_status writes 1 / 0 payloads strictly to namespaced publishers
+        mock_bridge = ROSPublisherBridge.__new__(ROSPublisherBridge)
+        mock_bridge.node = MagicMock()
+        mock_bridge.device_ns = "ugv_01"
+        pub_ns_net = MagicMock()
+        pub_ns_ap = MagicMock()
+        mock_bridge.publishers = {
+            "/ugv_01/mesh_active_network": pub_ns_net,
+            "/ugv_01/mesh_ap_status": pub_ns_ap,
+        }
+
+        mock_bridge.publish_device_status(1, 0)
+        self.assertEqual(pub_ns_net.publish.call_args[0][0].data, 1)
+        self.assertEqual(pub_ns_ap.publish.call_args[0][0].data, 0)
+
+        mock_bridge.publish_device_status(0, 1)
+        self.assertEqual(pub_ns_net.publish.call_args[0][0].data, 0)
+        self.assertEqual(pub_ns_ap.publish.call_args[0][0].data, 1)
 
 
 if __name__ == "__main__":

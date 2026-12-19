@@ -111,7 +111,7 @@ class ROSPublisherBridge:
         self.republished_lock = Lock()
         try:
             import rclpy
-            from std_msgs.msg import String
+            from std_msgs.msg import String, Int32
             from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
             if not rclpy.ok():
                 rclpy.init()
@@ -127,6 +127,22 @@ class ROSPublisherBridge:
             self.telemetry_pub = self.node.create_publisher(String, "/mesh_wifi_telemetry", 10)
             self.publishers["/mesh_wifi_telemetry"] = self.telemetry_pub
             self.topic_types["/mesh_wifi_telemetry"] = String
+
+            # Register device-namespaced status topics (Int32: 1 or 0) for active network and AP role
+            if device_ns:
+                self._status_topics = {
+                    "active_network": [f"/{device_ns}/mesh_active_network"],
+                    "ap_status": [f"/{device_ns}/mesh_ap_status"],
+                }
+            else:
+                self._status_topics = {
+                    "active_network": ["/mesh_active_network"],
+                    "ap_status": ["/mesh_ap_status"],
+                }
+            for status_topic_list in self._status_topics.values():
+                for st_topic in status_topic_list:
+                    self.publishers[st_topic] = self.node.create_publisher(Int32, st_topic, 10)
+                    self.topic_types[st_topic] = Int32
 
             # Pre-register ALLOWED topics from config/topics.yaml and system_topics.yaml
             for topic_name, topic_info in registry.all_topics().items():
@@ -243,6 +259,33 @@ class ROSPublisherBridge:
             msg = String()
             msg.data = json_str
             self.publishers["/mesh_wifi_telemetry"].publish(msg)
+        except Exception:
+            pass
+
+    def publish_device_status(self, active_network, ap_status):
+        """Publishes device-namespaced status (1 or 0) to /<device_ns>/mesh_active_network and /<device_ns>/mesh_ap_status."""
+        if not self.node:
+            return
+        try:
+            from std_msgs.msg import Int32
+            ns_prefix = f"/{self.device_ns}" if getattr(self, "device_ns", None) else ""
+            status_map = getattr(self, "_status_topics", None) or {
+                "active_network": [f"{ns_prefix}/mesh_active_network"],
+                "ap_status": [f"{ns_prefix}/mesh_ap_status"],
+            }
+            net_msg = Int32()
+            net_msg.data = 1 if active_network else 0
+            for t in status_map.get("active_network", []):
+                pub = self.publishers.get(t)
+                if pub:
+                    pub.publish(net_msg)
+
+            ap_msg = Int32()
+            ap_msg.data = 1 if ap_status else 0
+            for t in status_map.get("ap_status", []):
+                pub = self.publishers.get(t)
+                if pub:
+                    pub.publish(ap_msg)
         except Exception:
             pass
 
@@ -1833,8 +1876,14 @@ class MeshNode:
 
     def update_scheduler(self, current_loss_percent=None):
 
-        # Record local node heartbeat activity
+        # Record local node heartbeat activity and publish 1 Hz local status topics
         DATA_PROVIDER.record_node_activity(self.my_ip)
+        try:
+            active_net, ap_stat = DATA_PROVIDER.get_local_link_and_ap_status(self.my_ip)
+            if getattr(self, "ros_bridge", None):
+                self.ros_bridge.publish_device_status(active_net, ap_stat)
+        except Exception:
+            pass
 
         #
         # Update registry with live measured bandwidths, Tx/Rx rates, and data sizes
