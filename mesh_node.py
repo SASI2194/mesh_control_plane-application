@@ -22,6 +22,13 @@ os.environ["ROS_LOCALHOST_ONLY"] = "0"
 os.environ["RMW_IMPLEMENTATION"] = "rmw_zenoh_cpp"
 if "ROS_DOMAIN_ID" not in os.environ:
     os.environ["ROS_DOMAIN_ID"] = "55"
+_zenoh_override = os.environ.get("ZENOH_CONFIG_OVERRIDE", "").strip()
+if "transport/shared_memory/enabled" not in _zenoh_override:
+    os.environ["ZENOH_CONFIG_OVERRIDE"] = (
+        f"{_zenoh_override};transport/shared_memory/enabled=false"
+        if _zenoh_override
+        else "transport/shared_memory/enabled=false"
+    )
 
 from mesh_transport.zenoh_session import ZenohSession
 from mesh_transport.topic_receiver import TopicReceiver
@@ -321,14 +328,20 @@ class ROSPublisherBridge:
             # while mirroring transform topics (/tf, /tf_static) to both global and device-namespaced topics.
             is_transform = ros_topic == "/tf" or ros_topic == "/tf_static" or ros_topic.endswith("/tf") or ros_topic.endswith("/tf_static")
 
-            # Strict Monotonic Timestamp Guard for dynamic /tf:
-            # Drop stale or duplicate transforms from network/cache replays to completely eliminate TF_OLD_DATA warnings.
+            # Strict Monotonic Timestamp & Echo Guard for dynamic /tf:
+            # Drop stale, duplicate, or echoed local-robot transforms from network/cache replays
+            # to prevent TF_OLD_DATA warnings and /tf re-broadcast loops.
             if is_transform and "static" not in ros_topic and hasattr(msg, 'transforms'):
                 if not hasattr(self, '_last_tf_stamps'):
                     self._last_tf_stamps = {}
+                local_ns_prefixes = (f"{self.device_ns}/", f"/{self.device_ns}/") if (origin_ip and getattr(self, 'device_ns', None)) else ()
                 filtered_tf = []
                 for t in msg.transforms:
-                    pair_key = (t.header.frame_id, t.child_frame_id)
+                    f_id = getattr(t.header, 'frame_id', '') or ''
+                    c_id = getattr(t, 'child_frame_id', '') or ''
+                    if local_ns_prefixes and (f_id.startswith(local_ns_prefixes) or c_id.startswith(local_ns_prefixes)):
+                        continue
+                    pair_key = (f_id, c_id)
                     cur_stamp = (t.header.stamp.sec, t.header.stamp.nanosec)
                     last_stamp = self._last_tf_stamps.get(pair_key)
                     if last_stamp and cur_stamp <= last_stamp:
@@ -1782,6 +1795,30 @@ class MeshNode:
         is_transform = ros_topic in ("/tf", "/tf_static") or ros_topic.endswith("/tf") or ros_topic.endswith("/tf_static")
         if not is_transform and self.ros_bridge and self.ros_bridge.is_recently_republished(ros_topic, window_sec=1.0):
             return
+
+        # Prevent echoing other robots' /tf transforms received on global /tf back onto the mesh
+        if is_transform and "static" not in ros_topic and getattr(self, 'my_dev_ns', None):
+            other_namespaces = [d for d in IP_TO_NAMESPACE.values() if d != self.my_dev_ns]
+            if any((f"{d}/").encode("utf-8") in payload_bytes for d in other_namespaces):
+                try:
+                    from rclpy.serialization import deserialize_message, serialize_message
+                    from tf2_msgs.msg import TFMessage
+                    tf_msg = deserialize_message(payload_bytes, TFMessage)
+                    remote_prefixes = tuple(f"{d}/" for d in other_namespaces) + tuple(f"/{d}/" for d in other_namespaces)
+                    kept = [
+                        tr for tr in getattr(tf_msg, "transforms", [])
+                        if not (
+                            (getattr(tr.header, "frame_id", "") or "").startswith(remote_prefixes)
+                            or (getattr(tr, "child_frame_id", "") or "").startswith(remote_prefixes)
+                        )
+                    ]
+                    if not kept:
+                        return
+                    if len(kept) != len(tf_msg.transforms):
+                        tf_msg.transforms = kept
+                        payload_bytes = serialize_message(tf_msg)
+                except Exception:
+                    pass
 
         # Ground Control Station (GCS) protection filter:
         # A GCS station acts exclusively as a visualization (RViz2) and operator command portal.

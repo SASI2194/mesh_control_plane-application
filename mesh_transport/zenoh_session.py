@@ -50,6 +50,12 @@ class ZenohSession:
 
         resolved_file = resolve_zenoh_config_path(self.config_file)
         config = zenoh.Config.from_file(resolved_file)
+        # Disable Zenoh SHM on mesh_node's Python sessions: rmw_zenohd inside root Docker
+        # containers creates 0600 /dev/shm/*.zenoh pools that host non-root users cannot read.
+        try:
+            config.insert_json5("transport/shared_memory/enabled", "false")
+        except Exception:
+            pass
 
         self.session = zenoh.open(config)
 

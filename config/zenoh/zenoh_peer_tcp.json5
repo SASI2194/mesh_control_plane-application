@@ -158,7 +158,7 @@
       }
     },
     "shared_memory": {
-      "enabled": true,
+      "enabled": false,
       "mode": "lazy",
       "transport_optimization": {
         "enabled": true,
