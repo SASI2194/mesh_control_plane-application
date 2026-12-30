@@ -348,7 +348,7 @@ function setupTimeSyncModalListeners() {
             const res = await fetch('/api/time_sync', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ master_time: Date.now() / 1000 })
+                body: JSON.stringify({})
             });
 
             const data = await res.json();

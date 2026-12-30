@@ -57,6 +57,26 @@ def is_rtabmap_3d_cloud_topic(topic: str) -> bool:
     return any(k in clean for k in ["cloud_obstacles", "cloud_map", "cloud_ground", "octomap"])
 
 
+def is_raw_lidar_pointcloud_topic(topic: str) -> bool:
+    """
+    Checks if a topic or Zenoh key is an uncompressed raw 3D point cloud sensor stream
+    (/lidar_point_cloud, /ugv_02/lidar_point_cloud, filtered/55/ugv_02/lidar_point_cloud,
+    or /camera/depth/color/points) whose >256 KB frames require 256 KB chunking to avoid
+    Zenoh's 8-slot 64 KB TX drop queue. Excludes compressed streams.
+    """
+    if not topic:
+        return False
+    clean = topic.strip().rstrip("/").lower()
+    if "compressed" in clean:
+        return False
+    return (
+        clean == "/lidar_point_cloud"
+        or clean.endswith("/lidar_point_cloud")
+        or clean == "/camera/depth/color/points"
+        or clean.endswith("/camera/depth/color/points")
+    )
+
+
 def is_heartbeat_or_health_topic(topic: str) -> bool:
     """
     Checks if a topic or Zenoh key is a heartbeat, health monitor, or aliveness topic

@@ -29,7 +29,7 @@ import sys
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread, RLock
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -185,6 +185,15 @@ class TelemetryDataProvider:
         self.node_activity = {}
         self.node_reported_times = {}
         self.node_clock_offsets = {}
+        self.node_clock_probe_times = {}
+        self._hb_offset_samples = {}
+        self._applied_sync_ids = set()
+        self._last_clock_probe_ts = 0.0
+        self._clock_probe_in_flight = False
+        self._chain_steered_macs = {}
+        self._chain_steer_cooldowns = {}
+        self._last_chain_steer_action = 0.0
+        self._known_radio_mac_map = {}
         self.forward_session = None
         self.mesh_node_running = False
         self.master_failover_event = None
@@ -209,19 +218,90 @@ class TelemetryDataProvider:
                 self.node_activity.clear()
                 self.node_reported_times.clear()
                 self.node_clock_offsets.clear()
+                if hasattr(self, "node_clock_probe_times"):
+                    self.node_clock_probe_times.clear()
+                if hasattr(self, "_hb_offset_samples"):
+                    self._hb_offset_samples.clear()
 
     def record_node_activity(self, node_ip, remote_timestamp=None):
-        """Records real-time application heartbeat activity timestamp and clock drift for a node IP."""
+        """Records real-time application heartbeat activity timestamp and bounded clock drift for a node IP."""
         with self.lock:
             now = time.time()
+            mono_now = time.monotonic()
             self.node_activity[node_ip] = now
             if remote_timestamp is not None:
                 try:
                     r_ts = float(remote_timestamp)
                     self.node_reported_times[node_ip] = r_ts
-                    self.node_clock_offsets[node_ip] = r_ts - now
+                    # Prefer direct HTTP RTT clock probes whenever fresh (< 10s), because
+                    # one-way Zenoh heartbeat timestamps include TCP head-of-line queuing lag.
+                    probe_times = getattr(self, "node_clock_probe_times", None)
+                    if probe_times is not None:
+                        last_probe = probe_times.get(node_ip, 0.0)
+                        if last_probe > 0.0 and (mono_now - last_probe) < 10.0:
+                            return
+
+                    # Fallback minimum-delay envelope over a 10s window: since one-way queue
+                    # latency d >= 0 always makes (r_ts - now) = true_offset - d more negative,
+                    # keeping the maximum offset in the window rejects transient queue spikes.
+                    sample_offset = r_ts - now
+                    hb_samples = getattr(self, "_hb_offset_samples", None)
+                    if hb_samples is None:
+                        hb_samples = {}
+                        self._hb_offset_samples = hb_samples
+                    prev = hb_samples.get(node_ip)
+                    if prev is not None and (mono_now - prev[0]) < 10.0:
+                        best_offset = max(prev[1], sample_offset)
+                        if sample_offset >= prev[1]:
+                            hb_samples[node_ip] = (mono_now, best_offset)
+                        else:
+                            hb_samples[node_ip] = (prev[0], best_offset)
+                        self.node_clock_offsets[node_ip] = best_offset
+                    else:
+                        hb_samples[node_ip] = (mono_now, sample_offset)
+                        self.node_clock_offsets[node_ip] = sample_offset
                 except Exception:
                     pass
+
+    def probe_peer_clock_offset(self, target_ip, timeout=1.0):
+        """
+        Measures true clock offset to target_ip via lightweight HTTP RTT midpoint probing
+        (/api/time_sync on port 8080), completely isolated from Zenoh data stream queuing.
+        """
+        try:
+            url = f"http://{target_ip}:8080/api/time_sync"
+            t0 = time.time()
+            with urllib.request.urlopen(url, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+            t1 = time.time()
+            rtt = t1 - t0
+            if rtt < 0.0 or rtt > 1.0:
+                return None
+            data = json.loads(raw)
+            remote_time = float(data.get("master_time", 0.0))
+            if remote_time <= 0.0:
+                return None
+            midpoint_local = (t0 + t1) / 2.0
+            offset = remote_time - midpoint_local
+            with self.lock:
+                self.node_reported_times[target_ip] = remote_time
+                self.node_clock_offsets[target_ip] = offset
+                if not hasattr(self, "node_clock_probe_times"):
+                    self.node_clock_probe_times = {}
+                self.node_clock_probe_times[target_ip] = time.monotonic()
+            return offset
+        except Exception:
+            return None
+
+    def _probe_online_peer_clocks(self, target_ips):
+        """Background worker that probes online peers' clocks in parallel via HTTP RTT."""
+        try:
+            if not target_ips:
+                return
+            with ThreadPoolExecutor(max_workers=min(8, len(target_ips))) as pool:
+                list(pool.map(self.probe_peer_clock_offset, target_ips))
+        finally:
+            self._clock_probe_in_flight = False
 
     def _format_clock_info(self, node_ip, is_local=False):
         """Calculates live estimated clock time, offset, and sync status for a device."""
@@ -256,13 +336,27 @@ class TelemetryDataProvider:
                 "clock_synced": False
             }
 
-    def apply_time_sync(self, master_time, sender_ip=None):
+    def apply_time_sync(self, master_time, sender_ip=None, sync_id=None):
         """
         Applies system clock synchronization to match master_time.
         Executes `date -u -s @<master_time>` and `hwclock --systohc`.
         """
         try:
             master_time = float(master_time)
+            if sync_id:
+                with self.lock:
+                    applied_ids = getattr(self, "_applied_sync_ids", None)
+                    if applied_ids is None:
+                        applied_ids = set()
+                        self._applied_sync_ids = applied_ids
+                    if sync_id in applied_ids:
+                        return {
+                            "status": "ALREADY_SYNCED",
+                            "message": f"Sync event {sync_id} already applied"
+                        }
+                    if len(applied_ids) > 200:
+                        applied_ids.clear()
+                    applied_ids.add(sync_id)
             current_time = time.time()
             delta = master_time - current_time
             epoch_arg = f"@{master_time:.3f}"
@@ -283,9 +377,14 @@ class TelemetryDataProvider:
                     pass
 
                 new_time = time.time()
-                if sender_ip:
-                    with self.lock:
+                with self.lock:
+                    if sender_ip:
                         self.node_clock_offsets[sender_ip] = 0.0
+                    # Clear cached offsets/probes since local wall clock just stepped
+                    if hasattr(self, "node_clock_probe_times"):
+                        self.node_clock_probe_times.clear()
+                    if hasattr(self, "_hb_offset_samples"):
+                        self._hb_offset_samples.clear()
 
                 print(f"[TIME SYNC] System time successfully updated to {epoch_arg} (drift corrected: {delta:+.3f}s)")
                 return {
@@ -313,19 +412,22 @@ class TelemetryDataProvider:
         1. Parallel HTTP REST dispatch (POST /api/time_sync/apply) to all active peer dashboards.
         2. Zenoh control-plane broadcast on `filtered/_mesh_time_sync/{my_ip}`.
         """
+        dispatch_ref = time.time()
         if master_time is None:
-            master_time = time.time()
+            master_time = dispatch_ref
         else:
             try:
                 master_time = float(master_time)
             except Exception:
-                master_time = time.time()
+                master_time = dispatch_ref
 
         my_ip = self._get_this_machine_ip()
+        sync_id = f"{my_ip}:{dispatch_ref:.6f}"
         payload_data = {
             "master_time": master_time,
             "master_time_str": datetime.datetime.fromtimestamp(master_time).strftime("%Y-%m-%d %H:%M:%S.%f")[:23],
             "sender_ip": my_ip,
+            "sync_id": sync_id,
             "timestamp": master_time
         }
 
@@ -348,7 +450,16 @@ class TelemetryDataProvider:
         def sync_remote_node(target_ip, node_id):
             url = f"http://{target_ip}:8080/api/time_sync/apply"
             try:
-                post_bytes = json.dumps(payload_data).encode("utf-8")
+                # Sample fresh master timestamp right before send so HTTP latency does not skew target clock
+                send_time = master_time + (time.time() - dispatch_ref)
+                per_target_payload = {
+                    "master_time": send_time,
+                    "master_time_str": datetime.datetime.fromtimestamp(send_time).strftime("%Y-%m-%d %H:%M:%S.%f")[:23],
+                    "sender_ip": my_ip,
+                    "sync_id": sync_id,
+                    "timestamp": send_time,
+                }
+                post_bytes = json.dumps(per_target_payload).encode("utf-8")
                 req = urllib.request.Request(
                     url,
                     data=post_bytes,
@@ -358,6 +469,7 @@ class TelemetryDataProvider:
                 with urllib.request.urlopen(req, timeout=3.0) as resp:
                     res_json = json.loads(resp.read().decode("utf-8"))
                     results[node_id] = {"ip": target_ip, "result": res_json}
+                self.probe_peer_clock_offset(target_ip, timeout=1.0)
             except Exception as ex:
                 results[node_id] = {"ip": target_ip, "result": {"status": "UNREACHABLE", "error": str(ex)}}
 
@@ -560,6 +672,23 @@ class TelemetryDataProvider:
                         node["latency"] = 0.0
                         node["rssi"] = -95
 
+            mono_now = time.monotonic()
+            if (
+                self.mesh_node_running
+                and not getattr(self, "_clock_probe_in_flight", False)
+                and (mono_now - getattr(self, "_last_clock_probe_ts", 0.0)) >= 2.0
+            ):
+                with self.lock:
+                    online_remote_ips = [
+                        n["ip"] for n in self.nodes
+                        if n.get("status") == "ONLINE"
+                        and not ((n["ip"] == target_ip) if target_ip else (n["ip"] in local_ips))
+                    ]
+                if online_remote_ips:
+                    self._last_clock_probe_ts = mono_now
+                    self._clock_probe_in_flight = True
+                    Thread(target=self._probe_online_peer_clocks, args=(online_remote_ips,), daemon=True).start()
+
             time.sleep(1.0)
 
     def _get_enabled_node_ids(self):
@@ -760,11 +889,222 @@ class TelemetryDataProvider:
                             self.local_hw_peers = hw_peers
                         if wifi_regs is not None:
                             self.local_wifi_reg_count = len(wifi_regs)
+
+                    if self.mesh_node_running and wifi_regs is not None:
+                        priority_order, _ = self._load_failover_config(target_ip)
+                        my_node_obj = next((n for n in self.nodes if n["ip"] == target_ip), None)
+                        local_nid = my_node_obj["id"] if my_node_obj else "UGV-01"
+                        self._reconcile_chain_steering(
+                            my_ip=target_ip,
+                            local_radio_ip=local_radio_ip,
+                            local_node_id=local_nid,
+                            wifi_regs=wifi_regs,
+                            hw_peers=hw_peers or [],
+                            priority_order=priority_order,
+                            client=client,
+                        )
                 except Exception:
                     pass
             except Exception:
                 pass
             time.sleep(2)
+
+    def _reconcile_chain_steering(
+        self,
+        my_ip,
+        local_radio_ip,
+        local_node_id,
+        wifi_regs,
+        hw_peers,
+        priority_order,
+        client=None,
+    ):
+        """
+        Option-A Dynamic Access-List Chain Steering (same SSID "swarm", zero device hardcoding):
+        - Keeps 1 primary mesh client directly on the local AP interface (wifi2 when Master AP,
+          or wifi2_vap when a UGV relays downstream) whenever an online UGV relay has an open vAP.
+        - Steers overflow mesh clients downstream via tagged access-list rules ("mcp_chain_steer:<keeper>").
+        - Automatically deletes steering rules if the relay disappears or a steered client goes offline > 20s.
+        """
+        try:
+            if client is None:
+                from hardware.routeros_client import RouterOSClient
+                client = RouterOSClient(host=local_radio_ip)
+
+            hw_mode = getattr(self, "current_hardware_mode", None)
+            local_node = next((n for n in self.nodes if n["ip"] == my_ip), None)
+            local_wifi = (local_node or {}).get("wifi_details") or {}
+            local_ifaces = {i.get("name"): i for i in local_wifi.get("interfaces", []) if isinstance(i, dict)}
+
+            if hw_mode == "AP":
+                ap_iface = "wifi2"
+            elif hw_mode == "STATION_BRIDGE":
+                vap_info = local_ifaces.get("wifi2_vap")
+                if not vap_info or vap_info.get("disabled") or "AP" not in str(vap_info.get("mode", "")).upper():
+                    return
+                ap_iface = "wifi2_vap"
+            else:
+                return
+
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            radio_ip_map = self._get_radio_ip_map()
+            radio_to_node = {}
+            for host_ip, r_ip in radio_ip_map.items():
+                n_obj = next((n for n in self.nodes if n["ip"] == host_ip), None)
+                if n_obj and r_ip not in radio_to_node:
+                    radio_to_node[r_ip] = n_obj
+
+            mac_map = getattr(self, "_known_radio_mac_map", None)
+            if mac_map is None:
+                mac_map = {}
+                self._known_radio_mac_map = mac_map
+
+            for p in hw_peers or []:
+                if not isinstance(p, dict):
+                    continue
+                p_mac = (p.get("mac") or "").upper()
+                p_ip = p.get("ip") or ""
+                if not p_mac or not p_ip:
+                    continue
+                matched_node = radio_to_node.get(p_ip) or next((n for n in self.nodes if n["ip"] == p_ip), None)
+                if matched_node:
+                    mac_map[p_mac] = matched_node["id"]
+                    if p_mac.startswith("04:"):
+                        mac_map["06:" + p_mac[3:]] = matched_node["id"]
+
+            steered_map = getattr(self, "_chain_steered_macs", None)
+            if steered_map is None:
+                steered_map = {}
+                self._chain_steered_macs = steered_map
+            cooldowns = getattr(self, "_chain_steer_cooldowns", None)
+            if cooldowns is None:
+                cooldowns = {}
+                self._chain_steer_cooldowns = cooldowns
+
+            def _is_node_hb_fresh(node_id, max_age=15.0):
+                n_obj = next((n for n in self.nodes if n["id"] == node_id), None)
+                if not n_obj:
+                    return False
+                with self.lock:
+                    last_hb = self.node_activity.get(n_obj["ip"], 0.0)
+                return (now_wall - last_hb) <= max_age
+
+            regs_on_ap = [
+                r for r in (wifi_regs or [])
+                if isinstance(r, dict) and (r.get("interface") or "wifi2") == ap_iface
+            ]
+            reg_macs_on_ap = {(r.get("mac-address") or r.get("mac") or "").upper(): r for r in regs_on_ap}
+            registered_node_ids = {mac_map[m] for m in reg_macs_on_ap if m in mac_map}
+
+            # 1. Failover & reachability cleanup for any active mcp_chain_steer ACL rules
+            acl_rules = client.get_wifi_access_list()
+            active_steer_rules = [
+                item for item in acl_rules
+                if isinstance(item, dict)
+                and str(item.get("comment") or "").startswith("mcp_chain_steer")
+                and (item.get("interface") or ap_iface) == ap_iface
+            ]
+
+            for rule in active_steer_rules:
+                r_mac = (rule.get("mac-address") or "").upper()
+                comment = str(rule.get("comment") or "")
+                keeper_id = comment.split(":", 1)[1] if ":" in comment else ""
+                steered_info = steered_map.get(r_mac, {})
+                steered_node_id = steered_info.get("node_id") or mac_map.get(r_mac, "")
+                steered_age = now_mono - steered_info.get("steered_at", now_mono)
+
+                keeper_lost = bool(keeper_id) and (
+                    keeper_id not in registered_node_ids or not _is_node_hb_fresh(keeper_id, max_age=15.0)
+                )
+                steered_stranded = bool(steered_node_id) and steered_age >= 20.0 and not _is_node_hb_fresh(steered_node_id, max_age=20.0)
+
+                if keeper_lost or steered_stranded or len(regs_on_ap) == 0:
+                    client.remove_wifi_access_rules(comment_prefix="mcp_chain_steer", mac_address=r_mac, interface=ap_iface)
+                    steered_map.pop(r_mac, None)
+                    if steered_stranded and r_mac:
+                        cooldowns[r_mac] = now_mono + 60.0
+                    print(
+                        f"[CHAIN STEER CLEANUP] Removed ACL rule for {r_mac} on {ap_iface} "
+                        f"(keeper_lost={keeper_lost}, stranded={steered_stranded})"
+                    )
+
+            # 2. If >= 2 ONLINE mesh clients share ap_iface, steer overflow client downstream to a relay vAP
+            if (now_mono - getattr(self, "_last_chain_steer_action", 0.0)) < 15.0:
+                return
+
+            mesh_clients = []
+            for r_mac, r_entry in reg_macs_on_ap.items():
+                nid = mac_map.get(r_mac)
+                if not nid or nid == local_node_id:
+                    continue
+                n_obj = next((n for n in self.nodes if n["id"] == nid), None)
+                if not n_obj or not _is_node_hb_fresh(nid, max_age=15.0):
+                    continue
+                try:
+                    rssi_val = float(str(r_entry.get("signal") or r_entry.get("rssi") or -65).split("d")[0])
+                except Exception:
+                    rssi_val = -65.0
+                rank_idx = priority_order.index(nid) if nid in priority_order else 999
+                mesh_clients.append({
+                    "mac": r_mac,
+                    "node_id": nid,
+                    "node": n_obj,
+                    "rank": rank_idx,
+                    "rssi": rssi_val,
+                })
+
+            if len(mesh_clients) < 2:
+                return
+
+            def _is_relay_capable(client_entry):
+                n_obj = client_entry["node"]
+                if n_obj.get("type") != "UGV":
+                    return False
+                w_ifaces = (n_obj.get("wifi_details") or {}).get("interfaces") or []
+                for wi in w_ifaces:
+                    if wi.get("name") == "wifi2_vap":
+                        return (not wi.get("disabled")) and ("AP" in str(wi.get("mode", "")).upper())
+                return True
+
+            relay_candidates = [c for c in mesh_clients if _is_relay_capable(c)]
+            if not relay_candidates:
+                return
+
+            # Keep highest-priority (lowest rank, strongest RSSI) eligible UGV relay on ap_iface
+            relay_candidates.sort(key=lambda c: (c["rank"], -c["rssi"]))
+            keeper = relay_candidates[0]
+
+            overflow = [
+                c for c in mesh_clients
+                if c["mac"] != keeper["mac"] and cooldowns.get(c["mac"], 0.0) <= now_mono
+            ]
+            if not overflow:
+                return
+
+            # Steer lowest-priority / weakest remaining client downstream first
+            overflow.sort(key=lambda c: (-c["rank"], c["rssi"]))
+            target = overflow[0]
+
+            if client.add_wifi_access_rule(
+                interface=ap_iface,
+                mac_address=target["mac"],
+                action="reject",
+                comment=f"mcp_chain_steer:{keeper['node_id']}",
+            ):
+                steered_map[target["mac"]] = {
+                    "node_id": target["node_id"],
+                    "keeper_id": keeper["node_id"],
+                    "interface": ap_iface,
+                    "steered_at": now_mono,
+                }
+                self._last_chain_steer_action = now_mono
+                print(
+                    f"[CHAIN STEER] {local_node_id} ({ap_iface}) kept {keeper['node_id']} and steered "
+                    f"{target['node_id']} ({target['mac']}) toward open relay vAP"
+                )
+        except Exception as e:
+            print(f"[CHAIN STEER ERROR] {e}")
 
 
     def _load_failover_config(self, my_ip=None):
@@ -1141,7 +1481,7 @@ class TelemetryDataProvider:
 
                 with self.lock:
                     nodes_dict = {n["id"]: n for n in self.nodes}
-                    my_node = next((n for n in self.nodes if n["ip"] == my_ip), None)
+                    my_node = next((n for n in getattr(self, "nodes", []) if n.get("ip") == my_ip), None)
                     local_node_id = my_node["id"] if my_node else "UGV-01"
 
                     # Check if THIS device is actively connected to the network
@@ -1368,9 +1708,11 @@ class TelemetryDataProvider:
             my_ip = self._get_this_machine_ip()
             radio_ip_map = self._get_radio_ip_map()
             local_radio_ip = radio_ip_map.get(my_ip, "192.168.3.2")
+            my_node = next((n for n in getattr(self, "nodes", []) if n.get("ip") == my_ip), None)
+            is_gcs = bool(my_node and my_node.get("type") == "GCS")
             print(f"[HARDWARE RECONCILIATION] Demoting local NetMetal AX radio ({local_radio_ip}) for host {my_ip} to STATION-BRIDGE mode...")
             client = RouterOSClient(host=local_radio_ip)
-            res = client.demote_to_station_bridge()
+            res = client.demote_to_station_bridge(is_gcs=is_gcs) if is_gcs else client.demote_to_station_bridge()
             if res:
                 self.current_hardware_mode = "STATION_BRIDGE"
             print(f"[HARDWARE DEMOTION RESULT] {res}")
@@ -1964,9 +2306,11 @@ class TelemetryDataProvider:
 DATA_PROVIDER = TelemetryDataProvider()
 
 
-class ReusableHTTPServer(HTTPServer):
-    """HTTPServer with socket reuse address enabled to prevent port bind failures."""
+class ReusableHTTPServer(ThreadingHTTPServer):
+    """Threaded HTTPServer with socket reuse and larger backlog to prevent peer/UI request stalls."""
     allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 32
 
 
 class DashboardRequestHandler(SimpleHTTPRequestHandler):
@@ -2005,7 +2349,8 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 elif self.path == "/api/time_sync/apply":
                     master_time = payload.get("master_time", time.time())
                     sender_ip = payload.get("sender_ip")
-                    res = DATA_PROVIDER.apply_time_sync(master_time, sender_ip=sender_ip)
+                    sync_id = payload.get("sync_id")
+                    res = DATA_PROVIDER.apply_time_sync(master_time, sender_ip=sender_ip, sync_id=sync_id)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Access-Control-Allow-Origin", "*")

@@ -44,6 +44,7 @@ from ros.topic_database import (
     TopicRegistry,
     is_2d_occupancy_grid_topic,
     is_rtabmap_3d_cloud_topic,
+    is_raw_lidar_pointcloud_topic,
     is_heartbeat_or_health_topic,
     is_priority_control_topic,
     is_compressed_topic,
@@ -328,10 +329,11 @@ class ROSPublisherBridge:
             # while mirroring transform topics (/tf, /tf_static) to both global and device-namespaced topics.
             is_transform = ros_topic == "/tf" or ros_topic == "/tf_static" or ros_topic.endswith("/tf") or ros_topic.endswith("/tf_static")
 
-            # Strict Monotonic Timestamp & Echo Guard for dynamic /tf:
-            # Drop stale, duplicate, or echoed local-robot transforms from network/cache replays
-            # to prevent TF_OLD_DATA warnings and /tf re-broadcast loops.
-            if is_transform and "static" not in ros_topic and hasattr(msg, 'transforms'):
+            # Strict Monotonic Timestamp & Echo Guard for /tf and /tf_static:
+            # Drop echoed local-robot transforms on both /tf and /tf_static, and drop
+            # stale/duplicate dynamic /tf timestamps to prevent TF_OLD_DATA and /tf loops.
+            if is_transform and hasattr(msg, 'transforms'):
+                is_static_tf = "static" in ros_topic
                 if not hasattr(self, '_last_tf_stamps'):
                     self._last_tf_stamps = {}
                 local_ns_prefixes = (f"{self.device_ns}/", f"/{self.device_ns}/") if (origin_ip and getattr(self, 'device_ns', None)) else ()
@@ -341,12 +343,13 @@ class ROSPublisherBridge:
                     c_id = getattr(t, 'child_frame_id', '') or ''
                     if local_ns_prefixes and (f_id.startswith(local_ns_prefixes) or c_id.startswith(local_ns_prefixes)):
                         continue
-                    pair_key = (f_id, c_id)
-                    cur_stamp = (t.header.stamp.sec, t.header.stamp.nanosec)
-                    last_stamp = self._last_tf_stamps.get(pair_key)
-                    if last_stamp and cur_stamp <= last_stamp:
-                        continue
-                    self._last_tf_stamps[pair_key] = cur_stamp
+                    if not is_static_tf:
+                        pair_key = (f_id, c_id)
+                        cur_stamp = (t.header.stamp.sec, t.header.stamp.nanosec)
+                        last_stamp = self._last_tf_stamps.get(pair_key)
+                        if last_stamp and cur_stamp <= last_stamp:
+                            continue
+                        self._last_tf_stamps[pair_key] = cur_stamp
                     filtered_tf.append(t)
                 if not filtered_tf:
                     return
@@ -495,7 +498,7 @@ class ROSSubscriberBridge:
                 node_name = f"mesh_control_plane_transmitter_{device_ns}" if device_ns else "mesh_control_plane_transmitter"
                 self.node = rclpy.create_node(node_name)
                 from rclpy.executors import MultiThreadedExecutor
-                self.executor = MultiThreadedExecutor(num_threads=4)
+                self.executor = MultiThreadedExecutor(num_threads=6)
                 self.executor.add_node(self.node)
 
             # Dedicated high-priority node and executor strictly for system transforms (/tf, /tf_static)
@@ -507,6 +510,13 @@ class ROSSubscriberBridge:
             self.tf_node = rclpy.create_node(tf_node_name)
             self.tf_executor = SingleThreadedExecutor()
             self.tf_executor.add_node(self.tf_node)
+
+            # Dedicated isolated node and executor strictly for raw 3D LiDAR PointCloud2 streams
+            # so 20 Hz PointCloud2 delivery is never starved behind heavy camera callbacks.
+            lidar_node_name = f"mesh_control_plane_lidar_transmitter_{device_ns}" if device_ns else "mesh_control_plane_lidar_transmitter"
+            self.lidar_node = rclpy.create_node(lidar_node_name)
+            self.lidar_executor = SingleThreadedExecutor()
+            self.lidar_executor.add_node(self.lidar_node)
 
             # Dedicated isolated node and executor strictly for RTAB-Map 2D/3D maps, obstacle clouds, and latched state topics
             # so low-frequency TRANSIENT_LOCAL SLAM updates are never starved behind 300+ Mbps camera/LiDAR callbacks.
@@ -618,8 +628,11 @@ class ROSSubscriberBridge:
                             durability=sub_durability,
                             history=HistoryPolicy.KEEP_LAST
                         )
+                        is_raw_lidar_sub = is_raw_lidar_pointcloud_topic(target_topic)
                         if is_transform_sub and hasattr(self, 'tf_node') and self.tf_node:
                             sub_node = self.tf_node
+                        elif is_raw_lidar_sub and hasattr(self, 'lidar_node') and self.lidar_node:
+                            sub_node = self.lidar_node
                         elif is_comp_sub and hasattr(self, 'compressed_node') and self.compressed_node:
                             sub_node = self.compressed_node
                         elif is_latched_sub and hasattr(self, 'map_node') and self.map_node:
@@ -639,20 +652,30 @@ class ROSSubscriberBridge:
                         elif is_2d_occupancy_grid_topic(target_topic):
                             target_msg_class = get_message_class("nav_msgs/msg/OccupancyGrid")
 
+                        cb_kwargs = {}
+                        if sub_node is self.node:
+                            try:
+                                from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+                                cb_kwargs["callback_group"] = MutuallyExclusiveCallbackGroup()
+                            except Exception:
+                                pass
+
                         try:
                             sub = sub_node.create_subscription(
                                 target_msg_class,
                                 target_topic,
                                 make_cb(target_topic),
                                 sub_qos,
-                                raw=True
+                                raw=True,
+                                **cb_kwargs
                             )
                         except TypeError:
                             sub = sub_node.create_subscription(
                                 target_msg_class,
                                 target_topic,
                                 make_cb(target_topic),
-                                sub_qos
+                                sub_qos,
+                                **cb_kwargs
                             )
                         self.subscribers[target_topic] = sub
 
@@ -663,6 +686,9 @@ class ROSSubscriberBridge:
             if hasattr(self, 'tf_executor') and self.tf_executor:
                 self.tf_thread = Thread(target=self._tf_spin_loop, daemon=True)
                 self.tf_thread.start()
+            if hasattr(self, 'lidar_executor') and self.lidar_executor:
+                self.lidar_thread = Thread(target=self._lidar_spin_loop, daemon=True)
+                self.lidar_thread.start()
             if hasattr(self, 'map_executor') and self.map_executor:
                 self.map_thread = Thread(target=self._map_spin_loop, daemon=True)
                 self.map_thread.start()
@@ -673,7 +699,7 @@ class ROSSubscriberBridge:
                 self.compressed_thread = Thread(target=self._compressed_spin_loop, daemon=True)
                 self.compressed_thread.start()
 
-            print(f"[INFO] ROS 2 Native Subscriber Bridge active (Dedicated TF, Map/3D-Cloud, Priority-1 & Compressed nodes, zero-copy raw capture for base + /{device_ns}/...)")
+            print(f"[INFO] ROS 2 Native Subscriber Bridge active (Dedicated TF, Raw LiDAR, Map/3D-Cloud, Priority-1 & Compressed nodes, zero-copy raw capture for base + /{device_ns}/...)")
         except Exception as e:
             print(f"[WARNING] ROS 2 Native Subscriber Bridge initialization warning: {e}")
 
@@ -714,6 +740,16 @@ class ROSSubscriberBridge:
             elif hasattr(self, 'priority_node') and self.priority_node:
                 import rclpy
                 rclpy.spin(self.priority_node)
+        except Exception:
+            pass
+
+    def _lidar_spin_loop(self):
+        try:
+            if hasattr(self, 'lidar_executor') and self.lidar_executor:
+                self.lidar_executor.spin()
+            elif hasattr(self, 'lidar_node') and self.lidar_node:
+                import rclpy
+                rclpy.spin(self.lidar_node)
         except Exception:
             pass
 
@@ -765,6 +801,8 @@ class ROSSubscriberBridge:
                 sub_qos = QoSProfile(depth=sub_depth, reliability=sub_reliability, durability=sub_durability, history=HistoryPolicy.KEEP_LAST)
                 if is_transform_sub and hasattr(self, 'tf_node') and self.tf_node:
                     sub_node = self.tf_node
+                elif is_raw_lidar_pointcloud_topic(target_topic) and hasattr(self, 'lidar_node') and self.lidar_node:
+                    sub_node = self.lidar_node
                 elif is_latched_sub and hasattr(self, 'map_node') and self.map_node:
                     sub_node = self.map_node
                 elif is_priority_control_topic(target_topic) and hasattr(self, 'priority_node') and self.priority_node:
@@ -1375,6 +1413,10 @@ class MeshNode:
                         cached_proc_cmds = self._get_local_process_cmdlines()
                         last_proc_refresh = now_mono
                     local_proc_cmds = cached_proc_cmds
+                    try:
+                        active_topic_set = {t for t, _ in node.get_topic_names_and_types()}
+                    except Exception:
+                        active_topic_set = None
 
                     IGNORED_SYSTEM_SUBS = {
                         "ugv_hardware_monitor", "sensor_health_monitor", "fastlio_mapping",
@@ -1420,6 +1462,7 @@ class MeshNode:
                                             target_topics.append(ns_c)
 
                         for ns_topic in target_topics:
+                            zenoh_key = f"filtered/55/{ns_topic.lstrip('/')}"
                             # Extract target device namespace if topic targets another fleet entity
                             target_dev_ns = None
                             clean_target = ns_topic.lstrip("/")
@@ -1428,6 +1471,20 @@ class MeshNode:
                                     target_dev_ns = clean_target.split("/", 1)[0]
                                     break
 
+                            # Never subscribe on Zenoh to our own local device namespace; local UGV nodes
+                            # (e.g. compress_ugv_01_main_sensors) must never trigger self-subscribed mesh floods.
+                            if target_dev_ns and getattr(self, 'my_dev_ns', None) and target_dev_ns == self.my_dev_ns:
+                                if zenoh_key in self.active_demand_subs:
+                                    old_sub = self.active_demand_subs.pop(zenoh_key)
+                                    try:
+                                        old_sub.undeclare()
+                                    except Exception:
+                                        pass
+                                continue
+
+                            if active_topic_set is not None and ns_topic not in active_topic_set and zenoh_key not in self.active_demand_subs:
+                                continue
+
                             all_subs = node.get_subscriptions_info_by_topic(ns_topic)
                             external_subs = []
                             for s in all_subs:
@@ -1435,7 +1492,7 @@ class MeshNode:
                                 s_ns = (s.node_namespace or "").strip("/")
                                 if s_name.startswith("mesh_control_plane") or s_name.startswith("_mesh_"):
                                     continue
-                                if s_name in IGNORED_SYSTEM_SUBS or s_name.startswith("launch_ros_"):
+                                if s_name in IGNORED_SYSTEM_SUBS or s_name.startswith("launch_ros_") or s_name.startswith("compress_"):
                                     continue
                                 if s_name.startswith("rtabmap") or s_name.startswith("descriptor_sharing"):
                                     continue
@@ -1460,7 +1517,6 @@ class MeshNode:
                                 external_subs.append(s)
 
                             sub_count = len(external_subs)
-                            zenoh_key = f"filtered/55/{ns_topic.lstrip('/')}"
 
                             if sub_count > 0:
                                 if zenoh_key not in self.active_demand_subs:
@@ -1678,7 +1734,11 @@ class MeshNode:
                             master_time = float(sync_data.get("master_time", 0.0))
                             if master_time > 0:
                                 print(f"[TIME SYNC] Received Zenoh time sync from {sender_ip}: {master_time}")
-                                DATA_PROVIDER.apply_time_sync(master_time, sender_ip=sender_ip)
+                                DATA_PROVIDER.apply_time_sync(
+                                    master_time,
+                                    sender_ip=sender_ip,
+                                    sync_id=sync_data.get("sync_id"),
+                                )
                         except Exception as e:
                             print(f"[TIME SYNC ERROR] Failed to process Zenoh time sync: {e}")
                 return
@@ -1721,8 +1781,9 @@ class MeshNode:
             if origin_ip == self.my_ip or origin_ip in ["127.0.0.1", "localhost"]:
                 return
 
-            # Record remote node activity and reassemble chunked/compressed payloads before Rx metrics & ROS publish
-            DATA_PROVIDER.record_node_activity(origin_ip, remote_timestamp=timestamp)
+            # Record remote node liveness only; do NOT compute clock offset from
+            # sensor/data MeshSample timestamps (chunked/queued traffic adds seconds of lag).
+            DATA_PROVIDER.record_node_activity(origin_ip)
             if not hasattr(self, "chunk_reassembler"):
                 self.chunk_reassembler = ChunkReassembler()
             complete, full_payload = self.chunk_reassembler.process_frame(origin_ip, key_str, raw_payload)
@@ -1733,7 +1794,7 @@ class MeshNode:
             ros_topic = self.mapper.zenoh_to_ros(key_str)
             if ros_topic:
                 effective_seq = seq_num if seq_num > 0 else None
-                self.bw_monitor.record_rx_sample(ros_topic, len(raw_payload), effective_seq)
+                self.bw_monitor.record_rx_sample(ros_topic, len(raw_payload), effective_seq, origin_id=origin_ip)
                 is_latched = any(k in ros_topic for k in ["robot_description", "tf_static", "map_metadata"]) or is_2d_occupancy_grid_topic(ros_topic) or is_rtabmap_3d_cloud_topic(ros_topic) or is_compressed_latched_topic(ros_topic)
                 if is_latched:
                     raw_payload = self._cache_latched_payload(ros_topic, raw_payload, origin_ip)
@@ -1788,16 +1849,24 @@ class MeshNode:
             print(f"[BLOCK ] {mesh_sample.key}")
 
     def on_local_ros_message(self, ros_topic, payload_bytes):
+        # Ignore topics explicitly namespaced for other fleet devices
+        if getattr(self, 'my_dev_ns', None):
+            clean_in = ros_topic.lstrip("/")
+            for dev_ns in IP_TO_NAMESPACE.values():
+                if dev_ns != self.my_dev_ns and (clean_in == dev_ns or clean_in.startswith(f"{dev_ns}/")):
+                    return
+
         # Ignore local re-published samples received from mesh receiver or ROSPublisherBridge
         if self._is_payload_republished(payload_bytes, ros_topic=ros_topic):
             return
 
         is_transform = ros_topic in ("/tf", "/tf_static") or ros_topic.endswith("/tf") or ros_topic.endswith("/tf_static")
+        is_tf_static = ros_topic == "/tf_static" or ros_topic.endswith("/tf_static")
         if not is_transform and self.ros_bridge and self.ros_bridge.is_recently_republished(ros_topic, window_sec=1.0):
             return
 
-        # Prevent echoing other robots' /tf transforms received on global /tf back onto the mesh
-        if is_transform and "static" not in ros_topic and getattr(self, 'my_dev_ns', None):
+        # Prevent echoing other robots' /tf and /tf_static transforms received globally back onto the mesh
+        if is_transform and getattr(self, 'my_dev_ns', None):
             other_namespaces = [d for d in IP_TO_NAMESPACE.values() if d != self.my_dev_ns]
             if any((f"{d}/").encode("utf-8") in payload_bytes for d in other_namespaces):
                 try:
@@ -1819,6 +1888,13 @@ class MeshNode:
                         payload_bytes = serialize_message(tf_msg)
                 except Exception:
                     pass
+            if is_tf_static and self.ros_bridge and self.ros_bridge.is_recently_republished(ros_topic, window_sec=2.0):
+                tf_digest = hashlib.md5(payload_bytes).digest()
+                if getattr(self, "_last_local_tf_static_digest", None) == tf_digest:
+                    return
+                self._last_local_tf_static_digest = tf_digest
+            elif is_tf_static:
+                self._last_local_tf_static_digest = hashlib.md5(payload_bytes).digest()
 
         # Ground Control Station (GCS) protection filter:
         # A GCS station acts exclusively as a visualization (RViz2) and operator command portal.

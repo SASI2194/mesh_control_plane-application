@@ -1,4 +1,5 @@
 import os
+from threading import Lock
 import zenoh
 
 
@@ -43,6 +44,7 @@ class ZenohSession:
         self.config_file = config_file
         self.session = None
         self.publishers = {}
+        self._pub_lock = Lock()
 
     #################################################################
 
@@ -80,12 +82,13 @@ class ZenohSession:
     def get_publisher(self, key):
         if not self.session:
             return None
-        if key not in self.publishers:
-            try:
-                self.publishers[key] = self.session.declare_publisher(key)
-            except Exception:
-                return None
-        return self.publishers.get(key)
+        with self._pub_lock:
+            if key not in self.publishers:
+                try:
+                    self.publishers[key] = self.session.declare_publisher(key)
+                except Exception:
+                    return None
+            return self.publishers.get(key)
 
     def publish(self, key, payload):
         pub = self.get_publisher(key)

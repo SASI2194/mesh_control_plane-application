@@ -36,24 +36,39 @@ class TopicWindowStats:
 
     def __init__(self, window_size_sec=3.5):
         self.window_size_sec = window_size_sec
+        self.loss_window_sec = max(float(window_size_sec), 10.0)
         self.samples = deque()  # (timestamp, byte_size, seq_num)
+        self.seq_events = deque()  # (timestamp, gaps_in_step, expected_in_step)
+        self._origin_last_seq = {}  # origin_id -> last_seq
+        self.total_gaps = 0
+        self.total_expected = 0
         self.sequence_number = 0
         self.last_update_time = time.monotonic()
         self.lock = Lock()
 
-    def add_sample(self, byte_size, seq_num=None):
+    def add_sample(self, byte_size, seq_num=None, origin_id=None):
         with self.lock:
             now = time.monotonic()
             if seq_num is not None:
-                if getattr(self, "last_seq", None) is not None:
-                    if seq_num > self.last_seq + 1:
-                        gap = seq_num - (self.last_seq + 1)
-                        self.total_gaps = getattr(self, "total_gaps", 0) + gap
-                    self.total_expected = getattr(self, "total_expected", 0) + max(1, seq_num - self.last_seq)
+                origin_key = origin_id or "default"
+                last_seq = self._origin_last_seq.get(origin_key)
+                if last_seq is not None:
+                    if seq_num > last_seq + 1:
+                        gap = seq_num - (last_seq + 1)
+                        self.seq_events.append((now, gap, seq_num - last_seq))
+                        self._origin_last_seq[origin_key] = seq_num
+                    elif seq_num == last_seq + 1:
+                        self.seq_events.append((now, 0, 1))
+                        self._origin_last_seq[origin_key] = seq_num
+                    else:
+                        # Handle publisher counter reset without fabricating negative/wrap gaps,
+                        # and ignore duplicate mirror / cached replay <= last_seq.
+                        if (last_seq - seq_num) > 50 or seq_num <= 2:
+                            self._origin_last_seq[origin_key] = seq_num
+                            self.seq_events.append((now, 0, 1))
                 else:
-                    self.total_gaps = 0
-                    self.total_expected = 1
-                self.last_seq = seq_num
+                    self._origin_last_seq[origin_key] = seq_num
+                    self.seq_events.append((now, 0, 1))
             else:
                 self.sequence_number += 1
 
@@ -66,6 +81,11 @@ class TopicWindowStats:
         cutoff = current_time - self.window_size_sec
         while self.samples and self.samples[0][0] < cutoff:
             self.samples.popleft()
+        loss_cutoff = current_time - self.loss_window_sec
+        while self.seq_events and self.seq_events[0][0] < loss_cutoff:
+            self.seq_events.popleft()
+        self.total_gaps = sum(ev[1] for ev in self.seq_events)
+        self.total_expected = sum(ev[2] for ev in self.seq_events)
 
     def get_metrics(self):
         """
@@ -124,7 +144,7 @@ class RealtimeBandwidthMonitor:
             stats = self.tx_stats[topic_name]
         return stats.add_sample(byte_size)
 
-    def record_rx_sample(self, topic_name, byte_size, seq_num=None):
+    def record_rx_sample(self, topic_name, byte_size, seq_num=None, origin_id=None):
         """Record Subscriber (Rx) received mesh sample that entered through transport."""
         if not topic_name:
             return 0
@@ -132,7 +152,7 @@ class RealtimeBandwidthMonitor:
             if topic_name not in self.rx_stats:
                 self.rx_stats[topic_name] = TopicWindowStats(self.window_size_sec)
             stats = self.rx_stats[topic_name]
-        return stats.add_sample(byte_size, seq_num)
+        return stats.add_sample(byte_size, seq_num, origin_id=origin_id)
 
     def get_topic_metrics(self, topic_name):
         """

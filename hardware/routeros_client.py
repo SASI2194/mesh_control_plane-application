@@ -520,23 +520,109 @@ class RouterOSClient:
             self.logger.error(f"REST API PATCH reconfiguration failed for {target_name} on {self.host}: {e}")
         return False
 
+    def get_wifi_access_list(self):
+        """Returns configured /interface/wifi/access-list entries via RouterOS v7 REST API."""
+        import urllib.request
+        import json
+
+        headers = self._get_auth_header()
+        try:
+            url = f"http://{self.host}/rest/interface/wifi/access-list"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data if isinstance(data, list) else []
+        except Exception as e:
+            self.logger.error(f"REST API GET access-list failed on {self.host}: {e}")
+            return []
+
+    def add_wifi_access_rule(self, interface, mac_address, action="reject", comment="mcp_chain_steer"):
+        """Adds a managed /interface/wifi/access-list rule if an identical active rule does not already exist."""
+        import urllib.request
+        import json
+
+        mac_norm = (mac_address or "").strip().upper()
+        if not mac_norm or not interface:
+            return False
+
+        for item in self.get_wifi_access_list():
+            if (
+                (item.get("mac-address") or "").upper() == mac_norm
+                and (item.get("interface") or "") == interface
+                and (item.get("action") or "") == action
+            ):
+                return True
+
+        headers = self._get_auth_header()
+        try:
+            url = f"http://{self.host}/rest/interface/wifi/access-list"
+            body = json.dumps({
+                "interface": interface,
+                "mac-address": mac_norm,
+                "action": action,
+                "comment": comment,
+            }).encode("utf-8")
+            req = urllib.request.Request(url, data=body, headers=headers, method="PUT")
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                if resp.status in [200, 201, 204]:
+                    self.logger.info(
+                        f"Added Wi-Fi access-list rule ({action} {mac_norm} on {interface}, {comment}) on {self.host}"
+                    )
+                    return True
+        except Exception as e:
+            self.logger.error(f"REST API PUT access-list failed on {self.host}: {e}")
+        return False
+
+    def remove_wifi_access_rules(self, comment_prefix="mcp_chain_steer", mac_address=None, interface=None):
+        """Removes managed /interface/wifi/access-list rules matching comment_prefix (and optional MAC/interface)."""
+        import urllib.request
+
+        mac_norm = (mac_address or "").strip().upper() if mac_address else None
+        removed = 0
+        headers = self._get_auth_header()
+
+        for item in self.get_wifi_access_list():
+            item_id = item.get(".id")
+            comment = str(item.get("comment") or "")
+            if not item_id or not comment.startswith(comment_prefix):
+                continue
+            if mac_norm and (item.get("mac-address") or "").upper() != mac_norm:
+                continue
+            if interface and (item.get("interface") or "") != interface:
+                continue
+            try:
+                url = f"http://{self.host}/rest/interface/wifi/access-list/{item_id}"
+                req = urllib.request.Request(url, headers=headers, method="DELETE")
+                with urllib.request.urlopen(req, timeout=2):
+                    removed += 1
+            except Exception as e:
+                self.logger.error(f"REST API DELETE access-list/{item_id} failed on {self.host}: {e}")
+        return removed
+
     def promote_to_master_ap(self, ssid="test_device"):
         """
         Reconfigures local NetMetal AX WiFi radio interfaces when this node is elected Master AP:
-        - Step 1: wifi2_vap / wifi2_vsb (Virtual slave interfaces) -> Mode: station-bridge FIRST
-        - Step 2: wifi2 (Physical 5GHz radio) -> Mode: ap SECOND
+        - Step 1: Disable virtual slave interfaces (wifi2_vap / wifi2_vsb) so Master AP
+                  does not associate back to downstream vAPs and form an L2 loop.
+        - Step 2: Set wifi2 (physical 5GHz radio) -> Mode: ap, enabled.
         """
-        self._rest_set_wifi_interface("wifi2_vap", mode="station-bridge", disabled=False)
-        self._rest_set_wifi_interface("wifi2_vsb", mode="station-bridge", disabled=False)
+        self._rest_set_wifi_interface("wifi2_vap", mode="station-bridge", disabled=True)
+        self._rest_set_wifi_interface("wifi2_vsb", mode="station-bridge", disabled=True)
         return self._rest_set_wifi_interface("wifi2", mode="ap", disabled=False)
 
-    def demote_to_station_bridge(self, ssid="test_device"):
+    def demote_to_station_bridge(self, ssid="test_device", is_gcs=False):
         """
         Reconfigures local NetMetal AX WiFi radio interfaces when this node is a client/slave:
-        - Step 1: wifi2 (Physical 5GHz radio) -> Mode: station-bridge FIRST
-        - Step 2: wifi2_vap / wifi2_vsb (Virtual slave interfaces) -> Mode: ap SECOND
+        - Step 1: Clear any local mcp_chain_steer ACL rules.
+        - Step 2: wifi2 (Physical 5GHz radio) -> Mode: station-bridge.
+        - Step 3: On UGVs enable wifi2_vap -> Mode: ap for downstream chaining; on GCS keep wifi2_vsb disabled.
         """
+        self.remove_wifi_access_rules(comment_prefix="mcp_chain_steer")
         s_master = self._rest_set_wifi_interface("wifi2", mode="station-bridge", disabled=False)
-        self._rest_set_wifi_interface("wifi2_vap", mode="ap", disabled=False)
-        self._rest_set_wifi_interface("wifi2_vsb", mode="ap", disabled=False)
+        if is_gcs:
+            self._rest_set_wifi_interface("wifi2_vsb", mode="station-bridge", disabled=True)
+            self._rest_set_wifi_interface("wifi2_vap", mode="ap", disabled=True)
+        else:
+            self._rest_set_wifi_interface("wifi2_vap", mode="ap", disabled=False)
+            self._rest_set_wifi_interface("wifi2_vsb", mode="station-bridge", disabled=True)
         return s_master
